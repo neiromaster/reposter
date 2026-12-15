@@ -242,4 +242,5 @@ class Settings(BaseSettings):
 
 if __name__ == "__main__":
     settings = Settings.load()
-    log(f"⚙️ {str(settings.model_dump())}")
+    sensitive = {"vk_tokenist_key", "telegram_api_hash"}
+    log(f"⚙️ {str(settings.model_dump(exclude=sensitive))}")

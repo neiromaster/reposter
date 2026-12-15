@@ -83,7 +83,9 @@ async def test_get_token_rejects_naive_expires_at(client: VKTokenistClient):
 async def test_get_token_refreshes_at_expiry_boundary(client: VKTokenistClient, monkeypatch: pytest.MonkeyPatch):
     fixed_now = datetime(2099, 1, 1, tzinfo=UTC)
     monkeypatch.setattr("src.reposter.services.vk_tokenist._utcnow", lambda: fixed_now)
-    route = respx.get("http://tokenist.test/token").respond(json=token_response(expires_at="2099-01-01T00:00:00Z").json())
+    route = respx.get("http://tokenist.test/token").respond(
+        json=token_response(expires_at="2099-01-01T00:00:00Z").json()
+    )
 
     await client.get_token()
     await client.get_token()
@@ -94,9 +96,7 @@ async def test_get_token_refreshes_at_expiry_boundary(client: VKTokenistClient, 
 @pytest.mark.asyncio
 @respx.mock
 async def test_get_token_force_bypasses_cache(client: VKTokenistClient):
-    route = respx.get("http://tokenist.test/token").mock(
-        side_effect=[token_response("tok1"), token_response("tok2")]
-    )
+    route = respx.get("http://tokenist.test/token").mock(side_effect=[token_response("tok1"), token_response("tok2")])
 
     assert await client.get_token() == "tok1"
     assert await client.get_token(force=True) == "tok2"
@@ -150,6 +150,37 @@ async def test_get_token_starting_retryable(client: VKTokenistClient):
         await client.get_token()
 
     assert exc_info.value.retryable is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [401, 403])
+@respx.mock
+async def test_get_token_bad_key_not_retryable(client: VKTokenistClient, status_code: int):
+    respx.get("http://tokenist.test/token").respond(status_code, json={"error": "unauthorized"})
+
+    with pytest.raises(VKTokenistError) as exc_info:
+        await client.get_token()
+
+    assert exc_info.value.retryable is False
+    assert "VK_TOKENIST_KEY" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_token_failed_forced_refresh_clears_cache(client: VKTokenistClient):
+    route = respx.get("http://tokenist.test/token").mock(
+        side_effect=[
+            token_response("tok1"),
+            httpx.Response(503, json={"status": "unavailable", "message": "refresh failed"}),
+            token_response("tok3"),
+        ]
+    )
+
+    assert await client.get_token() == "tok1"
+    with pytest.raises(VKTokenistError):
+        await client.get_token(force=True)
+    assert await client.get_token() == "tok3"
+    assert route.call_count == 3
 
 
 @pytest.mark.asyncio
