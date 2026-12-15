@@ -53,7 +53,8 @@ The main project configuration is located in the `config.yaml` file. Create this
 ```sh
 # Example .env
 # --- Core tokens and keys (can also be set via environment variables) ---
-VK_SERVICE_TOKEN: Your VK service access key
+VK_TOKENIST_KEY: api_key from %APPDATA%\vk-tokenist\config.json
+# VK_TOKENIST_URL: http://127.0.0.1:8765 (default)
 TELEGRAM_API_ID: Your Telegram API ID
 TELEGRAM_API_HASH: Your Telegram API Hash
 ```
@@ -152,21 +153,19 @@ To interact with the Telegram API on behalf of a user, you will need `api_id` an
 
 The first time the application runs with this data, it will ask for your phone number and confirmation code to create a session file (whose name is specified in `app.session_name`), which will be used for subsequent authorization.
 
-#### VK.ru (Service Access Key)
+#### VK.ru (vk-tokenist)
 
-To work with the VK API, you will need a **Service Access Token**. This key is used for requests on behalf of the application and does not require user authorization.
+VK no longer allows permanent user tokens. The VK ID access token is provided by the `vk-tokenist` service, which refreshes it on its own and serves the current token over HTTP.
 
-1. **Create a Standalone Application:**
-    * Go to [My VK Applications](https://vk.ru/apps?act=manage).
-    * Click "Create application".
-    * Select "Standalone application" type.
-    * Come up with a name and click "Connect application".
-    * In the application settings, go to the "Settings" section.
+1. **Set up vk-tokenist:**
+    * Follow the `vk-tokenist` README: configure the VK ID application, run `vk-tokenist login` once and start the service.
+    * Take `api_key` from its `config.json` (`%APPDATA%\vk-tokenist\config.json` on Windows).
 
-2. **Get the Service Access Key:**
-    * On the "Settings" page of your application, find the "Service Access Token" field.
-    * Copy this key.
-    * Paste the copied key into `config.yaml` in the `VK_SERVICE_TOKEN` field (or set it as an environment variable).
+2. **Configure reposter:**
+    * Set `VK_TOKENIST_KEY` to this `api_key` in `.env` or the environment.
+    * If the service listens on a non-default address (default `http://127.0.0.1:8765`), set `VK_TOKENIST_URL` as well.
+
+`reposter` caches the access token until its `expires_at`, reloads it once and retries the VK call on VK authorization errors (code `5` or HTTP `401`), and uses the service's `/healthz` endpoint for its health check.
 
 #### Boosty (Authentication)
 
