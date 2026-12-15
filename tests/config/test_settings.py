@@ -178,8 +178,7 @@ class TestSettingsValidation:
         assert settings.vk_tokenist_url == "https://tokenist.example.ts.net"
 
     def test_settings_tokenist_key_required(self, monkeypatch: MonkeyPatch):
-        for var in ("VK_TOKENIST_KEY", "VK_SERVICE_TOKEN", "VK_USER_TOKEN"):
-            monkeypatch.delenv(var, raising=False)
+        monkeypatch.delenv("VK_TOKENIST_KEY", raising=False)
         monkeypatch.setenv("TELEGRAM_API_ID", "12345")
         monkeypatch.setenv("TELEGRAM_API_HASH", "test_hash")
 
