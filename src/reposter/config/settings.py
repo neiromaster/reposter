@@ -142,8 +142,8 @@ class DownloaderConfig(BaseModel):
 
 
 class Settings(BaseSettings):
-    vk_service_token: str = Field(..., alias="VK_SERVICE_TOKEN")
-    vk_user_token: str | None = Field(default=None, alias="VK_USER_TOKEN")
+    vk_tokenist_key: str = Field(..., alias="VK_TOKENIST_KEY")
+    vk_tokenist_url: str = Field(default="http://127.0.0.1:8765", alias="VK_TOKENIST_URL")
     telegram_api_id: int = Field(..., alias="TELEGRAM_API_ID")
     telegram_api_hash: str = Field(..., alias="TELEGRAM_API_HASH")
 
