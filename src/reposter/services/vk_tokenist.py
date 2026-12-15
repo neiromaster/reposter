@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -40,6 +40,8 @@ class VKTokenistClient:
             return await self._fetch_token()
 
     async def _fetch_token(self) -> str:
+        self._access_token = None
+        self._expires_at = None
         try:
             resp = await self._client.get(
                 f"{self._base_url}/token",
@@ -59,6 +61,12 @@ class VKTokenistClient:
             self._expires_at = data.expires_at
             return data.access_token
 
+        if resp.status_code in (401, 403):
+            raise VKTokenistError(
+                f"vk-tokenist rejected VK_TOKENIST_KEY (HTTP {resp.status_code}); check VK_TOKENIST_KEY",
+                retryable=False,
+            )
+
         if resp.status_code == 503:
             status, message = self._parse_error(resp)
             raise VKTokenistError(
@@ -71,11 +79,12 @@ class VKTokenistClient:
     @staticmethod
     def _parse_error(resp: httpx.Response) -> tuple[str, str]:
         try:
-            data = resp.json()
+            raw: Any = resp.json()
         except ValueError:
             return "unknown", f"HTTP {resp.status_code}"
-        if not isinstance(data, dict):
+        if not isinstance(raw, dict):
             return "unknown", f"HTTP {resp.status_code}"
+        data = cast(dict[str, Any], raw)
         status = str(data.get("status", "unknown"))
         message = str(data.get("message", f"HTTP {resp.status_code}"))
         return status, message

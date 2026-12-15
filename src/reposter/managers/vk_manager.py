@@ -199,8 +199,12 @@ class VKManager(BaseManager):
 
         for attempt in range(2):
             token = await self._token_client.get_token(force=attempt > 0)
-            params = {**base_params, "access_token": token, "v": "5.199"}
-            resp = await self._client.get("https://api.vk.ru/method/wall.get", params=params)
+            params = {**base_params, "v": "5.199"}
+            resp = await self._client.get(
+                "https://api.vk.ru/method/wall.get",
+                params=params,
+                headers={"Authorization": f"Bearer {token}"},
+            )
 
             if resp.status_code == 401:
                 if attempt == 0:

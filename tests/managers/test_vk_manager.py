@@ -226,7 +226,8 @@ async def test_get_vk_wall_success(vk_manager: VKManager, settings: Settings):
     assert len(posts) == 1
     assert isinstance(posts[0], Post)
     assert posts[0].text == "Hello world"
-    assert route.calls[0].request.url.params["access_token"] == "fetched-token"
+    assert route.calls[0].request.headers["Authorization"] == "Bearer fetched-token"
+    assert "access_token" not in route.calls[0].request.url.params
 
 
 @pytest.mark.asyncio
@@ -518,10 +519,12 @@ async def test_get_vk_wall_uses_tokenist_token_for_donut_and_wall(vk_manager: VK
     assert vk_route.call_count == 2
     donut_params = vk_route.calls[0].request.url.params
     wall_params = vk_route.calls[1].request.url.params
-    assert donut_params["access_token"] == "fetched-token"
+    assert "access_token" not in donut_params
     assert donut_params["filter"] == "donut"
-    assert wall_params["access_token"] == "fetched-token"
+    assert vk_route.calls[0].request.headers["Authorization"] == "Bearer fetched-token"
+    assert "access_token" not in wall_params
     assert wall_params["filter"] == "all"
+    assert vk_route.calls[1].request.headers["Authorization"] == "Bearer fetched-token"
 
 
 @pytest.mark.asyncio
@@ -542,7 +545,7 @@ async def test_get_vk_wall_reloads_token_once_on_error_code_5(vk_manager: VKMana
     assert posts[0].text == "Hello"
     assert token_route.call_count == 2
     assert vk_route.call_count == 2
-    assert vk_route.calls[1].request.url.params["access_token"] == "tok2"
+    assert vk_route.calls[1].request.headers["Authorization"] == "Bearer tok2"
 
 
 @pytest.mark.asyncio
@@ -563,7 +566,7 @@ async def test_get_vk_wall_reloads_token_once_on_http_401(vk_manager: VKManager,
     assert posts[0].text == "Hello"
     assert token_route.call_count == 2
     assert vk_route.call_count == 2
-    assert vk_route.calls[1].request.url.params["access_token"] == "tok2"
+    assert vk_route.calls[1].request.headers["Authorization"] == "Bearer tok2"
 
 
 @pytest.mark.asyncio
@@ -635,9 +638,7 @@ async def test_health_check_uses_tokenist_healthz(vk_manager: VKManager, setting
 @respx.mock
 async def test_health_check_error_on_tokenist_unavailable(vk_manager: VKManager, settings: Settings):
     await vk_manager.setup(settings)
-    respx.get("http://tokenist.test/healthz").respond(
-        503, json={"status": "unavailable", "message": "refresh failed"}
-    )
+    respx.get("http://tokenist.test/healthz").respond(503, json={"status": "unavailable", "message": "refresh failed"})
 
     result = await vk_manager.health_check()
 
@@ -673,3 +674,19 @@ async def test_should_retry_respects_tokenist_error_retryable(vk_manager: VKMana
 
     assert await vk_manager._should_retry(retryable_state) is True
     assert await vk_manager._should_retry(non_retryable_state) is False
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_vk_wall_tokenist_bad_key_not_retried(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    token_route = respx.get("http://tokenist.test/token").respond(401, json={"error": "unauthorized"})
+    vk_route = respx.get("https://api.vk.ru/method/wall.get").respond(
+        json=cast(dict[str, object], wall_response("Hello"))
+    )
+
+    with pytest.raises(VKTokenistError, match="VK_TOKENIST_KEY"):
+        await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
+
+    assert vk_route.call_count == 0
+    assert token_route.call_count == 1

@@ -4,6 +4,16 @@ from pydantic import BaseModel
 
 Comparable = BaseModel | dict[str, Any] | list[Any] | str | int | float | bool | None
 
+SENSITIVE_KEYS: frozenset[str] = frozenset(
+    {
+        "vk_tokenist_key",
+        "telegram_api_hash",
+        "access_token",
+        "refresh_token",
+        "api_key",
+    }
+)
+
 
 def deep_diff(old: Comparable, new: Comparable, path: str = "") -> list[str]:
     """
@@ -22,6 +32,14 @@ def deep_diff(old: Comparable, new: Comparable, path: str = "") -> list[str]:
             new_path = f"{path}.{key}" if path else key
             old_val = old.get(key)
             new_val = new.get(key)
+            if key in SENSITIVE_KEYS:
+                if key not in old:
+                    changes.append(f"➕ Добавлено: {new_path} = '***'")
+                elif key not in new:
+                    changes.append(f"➖ Удалено: {new_path} (было: '***')")
+                elif old_val != new_val:
+                    changes.append(f"🔄 Изменено: {new_path} (значение скрыто)")
+                continue
             if key not in old:
                 changes.append(f"➕ Добавлено: {new_path} = {repr(new_val)}")
             elif key not in new:
