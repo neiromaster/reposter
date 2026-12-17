@@ -12,7 +12,13 @@ import respx
 import tenacity
 from pydantic import HttpUrl
 
-from src.reposter.config.settings import CookiesViaSshConfig, DownloaderConfig, Settings
+from src.reposter.config.settings import (
+    AppConfig,
+    CookiesViaSshConfig,
+    DownloaderConfig,
+    FloodControlConfig,
+    Settings,
+)
 from src.reposter.exceptions import VKApiError, VKCookieError, VKSessionExpiredError
 from src.reposter.managers.vk_manager import VKManager
 from src.reposter.models import Post
@@ -37,6 +43,7 @@ class FakeCookieSource:
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     mock_settings = MagicMock(spec=Settings)
+    mock_settings.app = AppConfig()
     mock_settings.downloader = DownloaderConfig(
         cookies_from_browser="firefox:default-release-1",
         output_path=tmp_path / "downloads",
@@ -50,8 +57,16 @@ def cookie_source() -> FakeCookieSource:
 
 
 @pytest.fixture
-async def vk_manager(cookie_source: FakeCookieSource) -> AsyncGenerator[VKManager, None]:
-    manager = VKManager()
+def sleeps() -> list[float]:
+    return []
+
+
+@pytest.fixture
+async def vk_manager(cookie_source: FakeCookieSource, sleeps: list[float]) -> AsyncGenerator[VKManager, None]:
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    manager = VKManager(sleep=fake_sleep)
     manager.set_shutdown_event(asyncio.Event())
     with patch("src.reposter.managers.vk_manager.build_vk_cookie_source", return_value=cookie_source):
         yield manager
@@ -82,6 +97,10 @@ def wall_route(items: list[dict[str, Any]] | None = None, count: int | None = No
     return respx.post(WALL_URL).respond(
         json={"response": {"count": len(payload_items) if count is None else count, "items": payload_items}}
     )
+
+
+def flood_response(code: int = 9, message: str = "Flood control") -> httpx.Response:
+    return httpx.Response(200, json={"error": {"error_code": code, "error_msg": message}})
 
 
 def post_item(post_id: int, text: str = "Hello", *, is_donut: bool = False) -> dict[str, Any]:
@@ -178,6 +197,27 @@ async def test_update_config_restarts_if_restart_wait_changed(vk_manager: VKMana
         await vk_manager.update_config(settings)
         mock_shutdown.assert_awaited_once()
         mock_setup.assert_awaited_once_with(settings)
+
+
+@pytest.mark.asyncio
+async def test_update_config_applies_flood_config_without_restart(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    old_web_client = vk_manager._web_client
+    settings.app = AppConfig(
+        flood_control=FloodControlConfig(max_attempts=2, initial_delay_seconds=1.0, max_delay_seconds=1.0)
+    )
+
+    with (
+        patch.object(vk_manager, "shutdown", new_callable=AsyncMock) as mock_shutdown,
+        patch.object(vk_manager, "setup", new_callable=AsyncMock) as mock_setup,
+    ):
+        await vk_manager.update_config(settings)
+        mock_shutdown.assert_not_awaited()
+        mock_setup.assert_not_awaited()
+
+    assert vk_manager._flood_config.max_attempts == 2
+    assert vk_manager._flood_config.initial_delay_seconds == 1.0
+    assert vk_manager._web_client is old_web_client
 
 
 @pytest.mark.asyncio
@@ -539,6 +579,141 @@ async def test_get_vk_wall_api_error_not_retried(vk_manager: VKManager, settings
 
     assert exc_info.value.code == 15
     assert wall.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_vk_wall_retries_flood_control_with_exponential_backoff(
+    vk_manager: VKManager, settings: Settings, sleeps: list[float]
+):
+    settings.app = AppConfig(
+        flood_control=FloodControlConfig(max_attempts=4, initial_delay_seconds=10.0, max_delay_seconds=25.0)
+    )
+    await vk_manager.setup(settings)
+    mint_route()
+    resolve_route()
+    wall = respx.post(WALL_URL).mock(
+        side_effect=[
+            flood_response(),
+            flood_response(),
+            flood_response(),
+            httpx.Response(200, json={"response": {"count": 1, "items": [post_item(1)]}}),
+        ]
+    )
+
+    posts = await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
+
+    assert [post.id for post in posts] == [1]
+    assert wall.call_count == 4
+    assert sleeps == [10.0, 20.0, 25.0]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_vk_wall_retries_flood_control_on_resolve(
+    vk_manager: VKManager, settings: Settings, sleeps: list[float]
+):
+    settings.app = AppConfig(
+        flood_control=FloodControlConfig(max_attempts=2, initial_delay_seconds=12.0, max_delay_seconds=12.0)
+    )
+    await vk_manager.setup(settings)
+    mint_route()
+    resolve = respx.post(RESOLVE_URL).mock(
+        side_effect=[
+            flood_response(),
+            httpx.Response(200, json={"response": {"object_id": 12345, "type": "group"}}),
+        ]
+    )
+    wall_route([])
+
+    await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
+
+    assert resolve.call_count == 2
+    assert sleeps == [12.0]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_vk_wall_flood_control_exhausted_raises_vk_api_error(
+    vk_manager: VKManager, settings: Settings, sleeps: list[float]
+):
+    settings.app = AppConfig(
+        flood_control=FloodControlConfig(max_attempts=3, initial_delay_seconds=10.0, max_delay_seconds=20.0)
+    )
+    await vk_manager.setup(settings)
+    mint_route()
+    resolve_route()
+    wall = respx.post(WALL_URL).respond(json={"error": {"error_code": 9, "error_msg": "Flood control"}})
+
+    with pytest.raises(VKApiError, match="Flood control") as exc_info:
+        await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
+
+    assert exc_info.value.code == 9
+    assert wall.call_count == 3
+    assert sleeps == [10.0, 20.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        (6, "Too many requests per second"),
+        (29, "Rate limit reached"),
+    ],
+)
+@respx.mock
+async def test_get_vk_wall_retries_other_rate_limit_codes(
+    vk_manager: VKManager,
+    settings: Settings,
+    sleeps: list[float],
+    code: int,
+    message: str,
+):
+    settings.app = AppConfig(
+        flood_control=FloodControlConfig(max_attempts=2, initial_delay_seconds=1.0, max_delay_seconds=1.0)
+    )
+    await vk_manager.setup(settings)
+    mint_route()
+    resolve_route()
+    wall = respx.post(WALL_URL).mock(
+        side_effect=[
+            flood_response(code, message),
+            httpx.Response(200, json={"response": {"count": 1, "items": [post_item(1)]}}),
+        ]
+    )
+
+    posts = await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
+
+    assert [post.id for post in posts] == [1]
+    assert wall.call_count == 2
+    assert sleeps == [1.0]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_vk_wall_flood_retry_stops_on_shutdown(
+    vk_manager: VKManager, settings: Settings, sleeps: list[float]
+):
+    settings.app = AppConfig(
+        flood_control=FloodControlConfig(max_attempts=3, initial_delay_seconds=5.0, max_delay_seconds=5.0)
+    )
+    shutdown_event = cast(asyncio.Event, vk_manager._shutdown_event)
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        shutdown_event.set()
+
+    vk_manager._sleep = fake_sleep
+    await vk_manager.setup(settings)
+    mint_route()
+    resolve_route()
+    wall = respx.post(WALL_URL).respond(json={"error": {"error_code": 9, "error_msg": "Flood control"}})
+
+    with pytest.raises(asyncio.CancelledError):
+        await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
+
+    assert wall.call_count == 1
+    assert sleeps == [5.0]
 
 
 @pytest.mark.asyncio

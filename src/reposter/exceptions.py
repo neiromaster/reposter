@@ -1,5 +1,10 @@
 """Custom exceptions for the application."""
 
+from typing import Final
+
+# VK API errors meaning the request was throttled and may succeed after a pause.
+VK_RATE_LIMIT_ERROR_CODES: Final[frozenset[int]] = frozenset({6, 9, 29})
+
 
 class PostProcessingError(Exception):
     """Custom exception for errors during post processing."""

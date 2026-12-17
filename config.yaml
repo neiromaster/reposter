@@ -6,6 +6,15 @@ app:
   state_file: "state.yaml"
   # Name of the session file for the Telegram user account
   session_name: "user_session"
+  # Random pause range between bindings, in seconds
+  binding_pause:
+    min_seconds: 5
+    max_seconds: 15
+  # Exponential backoff on VK rate limit / Flood control errors
+  flood_control:
+    max_attempts: 6
+    initial_delay_seconds: 30
+    max_delay_seconds: 300
 
 # VK to Telegram/Boosty bindings with names
 bindings:

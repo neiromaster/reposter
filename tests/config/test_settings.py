@@ -8,10 +8,13 @@ from _pytest.monkeypatch import MonkeyPatch
 from pydantic import ValidationError
 
 from src.reposter.config.settings import (
+    AppConfig,
     BindingConfig,
+    BindingPauseConfig,
     BoostyConfig,
     CookiesViaSshConfig,
     DownloaderConfig,
+    FloodControlConfig,
     RetryConfig,
     Settings,
     TelegramConfig,
@@ -249,6 +252,32 @@ class TestYamlConfigSource:
 
         # Assert
         assert first_read is second_read
+
+
+class TestAppPacingConfig:
+    def test_defaults(self):
+        app = AppConfig()
+        assert app.binding_pause.min_seconds == 5.0
+        assert app.binding_pause.max_seconds == 15.0
+        assert app.flood_control.max_attempts == 6
+        assert app.flood_control.initial_delay_seconds == 30.0
+        assert app.flood_control.max_delay_seconds == 300.0
+
+    def test_binding_pause_rejects_max_less_than_min(self):
+        with pytest.raises(ValidationError):
+            BindingPauseConfig(min_seconds=10, max_seconds=5)
+
+    def test_flood_control_rejects_max_delay_less_than_initial(self):
+        with pytest.raises(ValidationError):
+            FloodControlConfig(initial_delay_seconds=30, max_delay_seconds=10)
+
+    def test_flood_control_rejects_zero_attempts(self):
+        with pytest.raises(ValidationError):
+            FloodControlConfig(max_attempts=0)
+
+    def test_flood_control_rejects_negative_delays(self):
+        with pytest.raises(ValidationError):
+            FloodControlConfig(initial_delay_seconds=-1)
 
 
 class TestDownloaderCookiesSpec:

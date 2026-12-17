@@ -9,6 +9,7 @@ from _pytest.logging import LogCaptureFixture
 
 from src.reposter.config.settings import (
     AppConfig,
+    BindingPauseConfig,
     Settings,
 )
 from src.reposter.config.settings import (
@@ -23,6 +24,7 @@ from src.reposter.config.settings import (
 from src.reposter.config.settings import (
     VKConfig as VKSource,
 )
+from src.reposter.exceptions import VKApiError
 from src.reposter.executors.binding_task_executor import BindingTaskExecutor, save_new_posts_to_json
 from src.reposter.managers.boosty_manager import BoostyManager
 from src.reposter.managers.telegram_manager import TelegramManager
@@ -408,6 +410,143 @@ class TestBindingTaskExecutor:
 
             # Assert that set_last_post_id was never called
             mock_set_last_post_id.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_execute_pauses_randomly_between_bindings(
+        self, binding_task_executor: BindingTaskExecutor, settings: Settings
+    ):
+        settings.app = AppConfig(
+            state_file=Path("test_state.yaml"),
+            binding_pause=BindingPauseConfig(min_seconds=5.0, max_seconds=15.0),
+        )
+        settings.bindings = {
+            "first": Binding(
+                vk=VKSource(domain="first", post_count=5, post_source="wall"),
+                telegram=TelegramTarget(channel_ids=[123]),
+            ),
+            "second": Binding(
+                vk=VKSource(domain="second", post_count=5, post_source="wall"),
+                telegram=TelegramTarget(channel_ids=[123]),
+            ),
+        }
+        events: list[tuple[str, object]] = []
+
+        async def fake_sleep(seconds: float) -> None:
+            events.append(("sleep", seconds))
+
+        async def wall_side_effect(**kwargs: Any) -> list[Post]:
+            events.append(("wall", kwargs["domain"]))
+            return []
+
+        binding_task_executor._sleep = fake_sleep
+
+        with (
+            patch("src.reposter.executors.binding_task_executor.get_last_post_id", return_value=1),
+            patch.object(binding_task_executor.vk_manager, "get_vk_wall", side_effect=wall_side_effect),
+            patch("src.reposter.executors.binding_task_executor.random.uniform", return_value=7.5) as mock_uniform,
+        ):
+            await binding_task_executor.execute(settings)
+
+        mock_uniform.assert_called_once_with(5.0, 15.0)
+        assert events == [("wall", "first"), ("sleep", 7.5), ("wall", "second")]
+
+    @pytest.mark.asyncio
+    async def test_execute_pause_stops_on_shutdown(
+        self, binding_task_executor: BindingTaskExecutor, settings: Settings
+    ):
+        settings.app = AppConfig(
+            state_file=Path("test_state.yaml"),
+            binding_pause=BindingPauseConfig(min_seconds=5.0, max_seconds=15.0),
+        )
+        settings.bindings = {
+            "first": Binding(
+                vk=VKSource(domain="first", post_count=5, post_source="wall"),
+                telegram=TelegramTarget(channel_ids=[123]),
+            ),
+            "second": Binding(
+                vk=VKSource(domain="second", post_count=5, post_source="wall"),
+                telegram=TelegramTarget(channel_ids=[123]),
+            ),
+        }
+        shutdown_event = Event()
+        binding_task_executor.set_shutdown_event(shutdown_event)
+
+        async def fake_sleep(seconds: float) -> None:
+            shutdown_event.set()
+
+        binding_task_executor._sleep = fake_sleep
+
+        with (
+            patch("src.reposter.executors.binding_task_executor.get_last_post_id", return_value=1),
+            patch.object(binding_task_executor.vk_manager, "get_vk_wall", return_value=[]) as mock_get_vk_wall,
+            patch("src.reposter.executors.binding_task_executor.random.uniform", return_value=7.5),
+        ):
+            await binding_task_executor.execute(settings)
+
+        assert mock_get_vk_wall.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_execute_breaks_remaining_bindings_on_flood_control(
+        self, binding_task_executor: BindingTaskExecutor, settings: Settings, capsys: pytest.CaptureFixture[str]
+    ):
+        settings.app = AppConfig(
+            state_file=Path("test_state.yaml"),
+            binding_pause=BindingPauseConfig(min_seconds=0.0, max_seconds=0.0),
+        )
+        settings.bindings = {
+            "first": Binding(
+                vk=VKSource(domain="first", post_count=5, post_source="wall"),
+                telegram=TelegramTarget(channel_ids=[123]),
+            ),
+            "second": Binding(
+                vk=VKSource(domain="second", post_count=5, post_source="wall"),
+                telegram=TelegramTarget(channel_ids=[123]),
+            ),
+        }
+
+        with (
+            patch("src.reposter.executors.binding_task_executor.get_last_post_id", return_value=1),
+            patch.object(
+                binding_task_executor.vk_manager,
+                "get_vk_wall",
+                side_effect=VKApiError("wall.get: код 9: Flood control", code=9),
+            ) as mock_get_vk_wall,
+        ):
+            await binding_task_executor.execute(settings)
+
+        assert mock_get_vk_wall.call_count == 1
+        assert "прерываю обработку оставшихся привязок" in capsys.readouterr().out
+
+    @pytest.mark.asyncio
+    async def test_execute_continues_after_non_flood_api_error(
+        self, binding_task_executor: BindingTaskExecutor, settings: Settings
+    ):
+        settings.app = AppConfig(
+            state_file=Path("test_state.yaml"),
+            binding_pause=BindingPauseConfig(min_seconds=0.0, max_seconds=0.0),
+        )
+        settings.bindings = {
+            "first": Binding(
+                vk=VKSource(domain="first", post_count=5, post_source="wall"),
+                telegram=TelegramTarget(channel_ids=[123]),
+            ),
+            "second": Binding(
+                vk=VKSource(domain="second", post_count=5, post_source="wall"),
+                telegram=TelegramTarget(channel_ids=[123]),
+            ),
+        }
+
+        with (
+            patch("src.reposter.executors.binding_task_executor.get_last_post_id", return_value=1),
+            patch.object(
+                binding_task_executor.vk_manager,
+                "get_vk_wall",
+                side_effect=[VKApiError("Access denied", code=15), []],
+            ) as mock_get_vk_wall,
+        ):
+            await binding_task_executor.execute(settings)
+
+        assert mock_get_vk_wall.call_count == 2
 
 
 class TestSaveNewPostsToJson:
