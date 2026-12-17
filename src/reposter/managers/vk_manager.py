@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from asyncio import Event
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import TracebackType
 from typing import Any, cast, final
@@ -17,23 +18,26 @@ from tenacity import (
     wait_exponential,
 )
 
-from ..config.settings import Settings
-from ..exceptions import VKApiError, VKCookieError, VKSessionExpiredError
+from ..config.settings import FloodControlConfig, Settings
+from ..exceptions import VK_RATE_LIMIT_ERROR_CODES, VKApiError, VKCookieError, VKSessionExpiredError
 from ..interfaces.base_manager import BaseManager
 from ..models import Post, WallGetResponse
 from ..services.vk_web import VKWebClient
+from ..utils.async_utils import sleep_cancelable
 from ..utils.log import log
 from ..utils.vk_cookies import VKCookieSource, build_vk_cookie_source
 
 
 class VKManager(BaseManager):
-    def __init__(self) -> None:
+    def __init__(self, *, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
         super().__init__()
         self._initialized: bool = False
         self._cookie_source: VKCookieSource | None = None
         self._web_client: VKWebClient | None = None
         self._cookie_config: tuple[object, ...] | None = None
         self._client: httpx.AsyncClient | None = None
+        self._sleep = sleep
+        self._flood_config = FloodControlConfig()
 
     def set_shutdown_event(self, event: Event) -> None:
         """Sets the shutdown event from the AppManager."""
@@ -60,6 +64,7 @@ class VKManager(BaseManager):
         self._cookie_source = build_vk_cookie_source(settings.downloader)
         self._web_client = VKWebClient(self._cookie_source)
         self._cookie_config = self._cookie_config_snapshot(settings)
+        self._flood_config = settings.app.flood_control.model_copy(deep=True)
 
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(10.0, connect=5.0),
@@ -75,6 +80,8 @@ class VKManager(BaseManager):
         if not self._initialized:
             await self.setup(settings)
             return
+
+        self._flood_config = settings.app.flood_control.model_copy(deep=True)
 
         if self._cookie_config == self._cookie_config_snapshot(settings):
             log("🌐 [VK] Конфигурация обновлена, без изменений.", indent=1)
@@ -150,6 +157,41 @@ class VKManager(BaseManager):
                 f"Повтор через {retry_state.next_action.sleep:.2f} c...",
                 indent=1,
             )
+
+    async def _call_vk(self, method: str, params: dict[str, Any]) -> Any:
+        """Calls a VK API method, backing off exponentially on rate-limit/flood-control errors."""
+        if self._web_client is None:
+            raise RuntimeError("Client not initialized. Call setup() first.")
+
+        flood_config = self._flood_config
+        attempt = 1
+        while True:
+            try:
+                return await self._web_client.call(method, params)
+            except VKApiError as exc:
+                if exc.code not in VK_RATE_LIMIT_ERROR_CODES:
+                    raise
+                if self._shutdown_event and self._shutdown_event.is_set():
+                    raise asyncio.CancelledError("Shutdown requested") from exc
+                if attempt >= flood_config.max_attempts:
+                    log(
+                        f"❌ [VK] {method}: запрос не выполнен после {attempt} попыток "
+                        f"из-за ограничения запросов VK: {exc}",
+                        indent=1,
+                    )
+                    raise
+                delay = min(
+                    flood_config.initial_delay_seconds * (2 ** (attempt - 1)),
+                    flood_config.max_delay_seconds,
+                )
+                log(
+                    f"⏳ [VK] {method}: {exc}. Ограничение запросов VK — жду {delay:.2f} c "
+                    f"(попытка {attempt + 1}/{flood_config.max_attempts})...",
+                    indent=1,
+                )
+                await sleep_cancelable(delay, shutdown_event=self._shutdown_event, sleep=self._sleep)
+                self._check_shutdown()
+                attempt += 1
 
     async def download_file(self, url: HttpUrl, download_path: Path) -> Path | None:
         """Downloads a file from a given URL with retries and saves it."""
@@ -237,7 +279,7 @@ class VKManager(BaseManager):
             else:
                 return numeric if numeric < 0 else -numeric
 
-            response = await self._web_client.call(
+            response = await self._call_vk(
                 "utils.resolveScreenName",
                 {"screen_name": raw_domain},
             )
@@ -261,7 +303,7 @@ class VKManager(BaseManager):
         if self._web_client is None:
             raise RuntimeError("Client not initialized. Call setup() first.")
         form = {**{str(key): str(value) for key, value in params.items()}, "owner_id": str(owner_id)}
-        return await self._web_client.call("wall.get", form)
+        return await self._call_vk("wall.get", form)
 
     async def get_vk_wall(self, domain: str, page_size: int, post_source: str, last_post_id: int | None) -> list[Post]:
         """Requests posts from a VK wall (or Donut) with retry and cancellation."""

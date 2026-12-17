@@ -1,5 +1,8 @@
+import asyncio
 import json
-from asyncio import Event
+import random
+from asyncio import CancelledError, Event
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -7,6 +10,7 @@ import aiofiles
 
 from ..config.settings import Settings
 from ..core.state_manager import get_last_post_id, set_last_post_id
+from ..exceptions import VK_RATE_LIMIT_ERROR_CODES, VKApiError
 from ..interfaces.task_executor import BaseTaskExecutor
 from ..managers.boosty_manager import BoostyManager
 from ..managers.telegram_manager import TelegramManager
@@ -14,6 +18,7 @@ from ..managers.vk_manager import VKManager
 from ..managers.ytdlp_manager import YTDLPManager
 from ..models import Post as VkPost
 from ..processing.post_processor import PostProcessor
+from ..utils.async_utils import sleep_cancelable
 from ..utils.cleaner import delete_files_async
 from ..utils.log import log
 
@@ -45,6 +50,7 @@ class BindingTaskExecutor(BaseTaskExecutor):
         post_processor: PostProcessor,
         boosty_manager: BoostyManager | None = None,
         debug: bool = False,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self.vk_manager = vk_manager
         self.telegram_manager = telegram_manager
@@ -53,17 +59,42 @@ class BindingTaskExecutor(BaseTaskExecutor):
         self.boosty_manager = boosty_manager
         self.debug = debug
         self._shutdown_event: Event | None = None
+        self._sleep = sleep
 
     def set_shutdown_event(self, event: Event) -> None:
         """Sets the shutdown event."""
         self._shutdown_event = event
 
+    async def _pause_before_binding(self, settings: Settings, binding_name: str) -> bool:
+        """Sleeps a random pause before a binding; returns False if shutdown interrupted it."""
+        pause = random.uniform(
+            settings.app.binding_pause.min_seconds,
+            settings.app.binding_pause.max_seconds,
+        )
+        if pause <= 0:
+            return True
+        log(f"⏳ Пауза {pause:.1f} с перед привязкой '{binding_name}'...", indent=1)
+        try:
+            await sleep_cancelable(pause, shutdown_event=self._shutdown_event, sleep=self._sleep)
+        except CancelledError:
+            if self._shutdown_event and self._shutdown_event.is_set():
+                log("⏹️  Остановка — прерываю обработку привязок.", indent=1)
+                return False
+            raise
+        if self._shutdown_event and self._shutdown_event.is_set():
+            log("⏹️  Остановка — прерываю обработку привязок.", indent=1)
+            return False
+        return True
+
     async def execute(self, settings: Settings) -> None:
         log(f"📋 Обрабатываю {len(settings.bindings)} привязок...")
 
-        for binding_name, binding in settings.bindings.items():
+        for index, (binding_name, binding) in enumerate(settings.bindings.items()):
             if self._shutdown_event and self._shutdown_event.is_set():
                 log("⏹️  Остановка — прерываю обработку привязок.", indent=1)
+                break
+
+            if index > 0 and not await self._pause_before_binding(settings, binding_name):
                 break
 
             target_descriptions: list[str] = []
@@ -170,3 +201,9 @@ class BindingTaskExecutor(BaseTaskExecutor):
 
             except Exception as e:
                 log(f"❌ Критическая ошибка при получении постов для привязки {binding.vk.domain}: {e}", indent=2)
+                if isinstance(e, VKApiError) and e.code in VK_RATE_LIMIT_ERROR_CODES:
+                    log(
+                        "⛔ VK ограничил запросы — прерываю обработку оставшихся привязок до следующего цикла.",
+                        indent=2,
+                    )
+                    break

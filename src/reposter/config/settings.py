@@ -18,10 +18,35 @@ from ..utils.log import log
 CHANNEL_ID_RE: Final[re.Pattern[str]] = re.compile(r"^(@[A-Za-z0-9_]+|-?\d+)$")
 
 
+class BindingPauseConfig(BaseModel):
+    min_seconds: float = Field(default=5.0, ge=0)
+    max_seconds: float = Field(default=15.0, ge=0)
+
+    @model_validator(mode="after")
+    def check_range(self) -> BindingPauseConfig:
+        if self.max_seconds < self.min_seconds:
+            raise ValueError("binding_pause: max_seconds должен быть не меньше min_seconds")
+        return self
+
+
+class FloodControlConfig(BaseModel):
+    max_attempts: int = Field(default=6, ge=1)
+    initial_delay_seconds: float = Field(default=30.0, ge=0)
+    max_delay_seconds: float = Field(default=300.0, ge=0)
+
+    @model_validator(mode="after")
+    def check_delays(self) -> FloodControlConfig:
+        if self.max_delay_seconds < self.initial_delay_seconds:
+            raise ValueError("flood_control: max_delay_seconds должен быть не меньше initial_delay_seconds")
+        return self
+
+
 class AppConfig(BaseModel):
     wait_time_seconds: int = Field(default=600, ge=1)
     state_file: Path = Field(default=Path("state.yaml"))
     session_name: str = Field(default="user_session")
+    binding_pause: BindingPauseConfig = Field(default_factory=BindingPauseConfig)
+    flood_control: FloodControlConfig = Field(default_factory=FloodControlConfig)
 
 
 class VKConfig(BaseModel):
