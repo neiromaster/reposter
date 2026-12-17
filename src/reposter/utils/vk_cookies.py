@@ -12,11 +12,16 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Protocol
 
-from ..config.settings import DownloaderConfig
+from ..config.settings import CookiesViaSshConfig, DownloaderConfig
 from ..exceptions import VKCookieError, VKSessionExpiredError
 from .browser import resolve_default_firefox_profile, resolve_firefox_profile
 from .browser_restart import restart_browser
-from .ssh_cookies import CookieRow
+from .ssh_cookies import (
+    CookieFetchError,
+    CookieRow,
+    fetch_cookie_rows_via_ssh,
+    open_vk_tab_via_ssh,
+)
 
 
 def is_vk_host(host: str) -> bool:
@@ -126,3 +131,41 @@ class LocalFirefoxCookies:
 
     async def refresh(self) -> None:
         await restart_browser(self._config)
+
+
+class SshCookieSource:
+    """Reads VK cookies from Firefox on a remote machine over SSH."""
+
+    def __init__(self, cfg: CookiesViaSshConfig, *, wait_seconds: int) -> None:
+        self._cfg = cfg
+        self._wait_seconds = wait_seconds
+
+    async def get_cookie_header(self) -> str:
+        try:
+            rows = await fetch_cookie_rows_via_ssh(self._cfg)
+        except CookieFetchError as e:
+            raise VKCookieError(str(e), retryable=e.retryable) from e
+        if not rows:
+            raise VKSessionExpiredError(
+                "в куках удалённого Firefox нет действующих кук — войдите в VK на удалённой машине"
+            )
+        return build_vk_cookie_header(rows)
+
+    async def refresh(self) -> None:
+        try:
+            await open_vk_tab_via_ssh(self._cfg)
+        except CookieFetchError as e:
+            raise VKCookieError(str(e), retryable=e.retryable) from e
+        await asyncio.sleep(self._wait_seconds)
+
+
+def build_vk_cookie_source(config: DownloaderConfig) -> VKCookieSource:
+    """Builds the VK cookie source from downloader settings (SSH has priority)."""
+    if config.cookies_via_ssh.enabled:
+        return SshCookieSource(config.cookies_via_ssh, wait_seconds=config.browser_restart_wait_seconds)
+    if config.cookie_spec.browser != "firefox":
+        raise VKCookieError(
+            "Для VK нужны куки Firefox (cookies_from_browser: firefox:<профиль>)",
+            retryable=False,
+        )
+    return LocalFirefoxCookies(config)
