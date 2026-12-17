@@ -25,6 +25,20 @@ class VKApiError(Exception):
     pass
 
 
+class VKCookieError(Exception):
+    """Raised when VK cookies cannot be obtained from a cookie source."""
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class VKSessionExpiredError(Exception):
+    """Raised when the VK cookies no longer yield a working web session."""
+
+    pass
+
+
 class VKTokenistError(Exception):
     """Custom exception for errors from the vk-tokenist service."""
 

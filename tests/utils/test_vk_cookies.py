@@ -1,0 +1,193 @@
+import sqlite3
+import time
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from src.reposter.config.settings import DownloaderConfig
+from src.reposter.exceptions import VKCookieError, VKSessionExpiredError
+from src.reposter.utils import browser as browser_module
+from src.reposter.utils import vk_cookies as vk_cookies_module
+from src.reposter.utils.browser import ResolvedFirefoxProfile
+from src.reposter.utils.ssh_cookies import CookieRow
+from src.reposter.utils.vk_cookies import (
+    LocalFirefoxCookies,
+    build_vk_cookie_header,
+    is_vk_host,
+)
+
+
+def make_row(
+    host: str,
+    name: str,
+    value: str,
+    *,
+    path: str = "/",
+    secure: bool = True,
+    http_only: bool = True,
+    expiry: int = 0,
+) -> CookieRow:
+    return CookieRow(host=host, path=path, secure=secure, http_only=http_only, expiry=expiry, name=name, value=value)
+
+
+def create_cookie_db(profile_dir: Path) -> Path:
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    db_path = profile_dir / "cookies.sqlite"
+    now = int(time.time())
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute(
+            "CREATE TABLE moz_cookies ("
+            "id INTEGER PRIMARY KEY, host TEXT, path TEXT, isSecure INTEGER, isHttpOnly INTEGER, "
+            "expiry INTEGER, name TEXT, value TEXT)"
+        )
+        rows = [
+            (".vk.ru", "/", 1, 1, now + 3600, "remixsid", "secret-remix"),
+            ("vk.com", "/", 1, 1, now + 3600, "foo", "bar"),
+            ("example.com", "/", 1, 0, now + 3600, "bar", "evil"),
+            (".vk.ru", "/", 1, 0, 1, "stale", "old"),
+            (".vk.ru", "/", 1, 1, 0, "session_cookie", "sess"),
+        ]
+        connection.executemany(
+            "INSERT INTO moz_cookies (host, path, isSecure, isHttpOnly, expiry, name, value) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    return db_path
+
+
+def make_config(profile_dir: Path, cookies_from_browser: str | None = None) -> DownloaderConfig:
+    return DownloaderConfig(
+        cookies_from_browser=cookies_from_browser or f"firefox:{profile_dir}",
+        output_path=profile_dir.parent / "downloads",
+    )
+
+
+class TestIsVkHost:
+    @pytest.mark.parametrize(
+        "host",
+        [".vk.ru", "login.vk.ru", "web.api.vk.ru", "vk.com", ".vk.com"],
+    )
+    def test_vk_hosts(self, host: str):
+        assert is_vk_host(host) is True
+
+    @pytest.mark.parametrize(
+        "host",
+        ["notvk.ru", "vk.ru.evil.com", "example.com", "vk.com.evil"],
+    )
+    def test_non_vk_hosts(self, host: str):
+        assert is_vk_host(host) is False
+
+
+class TestBuildVkCookieHeader:
+    def test_filters_hosts_and_joins(self):
+        rows = [
+            make_row(".vk.ru", "remixsid", "remix"),
+            make_row("example.com", "bar", "evil"),
+            make_row(".vk.com", "foo", "bar"),
+        ]
+        assert build_vk_cookie_header(rows) == "remixsid=remix; foo=bar"
+
+    def test_missing_remixsid_raises_without_values(self):
+        rows = [make_row(".vk.ru", "secret", "top-secret-value")]
+        with pytest.raises(VKSessionExpiredError) as exc_info:
+            build_vk_cookie_header(rows)
+        assert "remixsid" in str(exc_info.value)
+        assert "top-secret-value" not in str(exc_info.value)
+
+
+class TestLocalFirefoxCookies:
+    @pytest.mark.asyncio
+    async def test_reads_vk_cookies_from_profile_db(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        profile_dir = tmp_path / "Profile"
+        create_cookie_db(profile_dir)
+        monkeypatch.setattr(browser_module, "_firefox_profiles_ini_paths", lambda: ())
+        source = LocalFirefoxCookies(make_config(profile_dir))
+
+        header = await source.get_cookie_header()
+
+        assert "remixsid=secret-remix" in header
+        assert "foo=bar" in header
+        assert "session_cookie=sess" in header
+        assert "bar=evil" not in header
+        assert "stale=old" not in header
+
+    @pytest.mark.asyncio
+    async def test_non_firefox_browser_rejected(self, tmp_path: Path):
+        source = LocalFirefoxCookies(make_config(tmp_path, cookies_from_browser="chrome:Default"))
+        with pytest.raises(VKCookieError) as exc_info:
+            await source.get_cookie_header()
+        assert exc_info.value.retryable is False
+        assert "Firefox" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_profile_less_firefox_uses_default(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        profile_dir = tmp_path / "Profile"
+        create_cookie_db(profile_dir)
+        monkeypatch.setattr(
+            vk_cookies_module,
+            "resolve_default_firefox_profile",
+            lambda: ResolvedFirefoxProfile(profile_dir, "default", True),
+        )
+        source = LocalFirefoxCookies(make_config(tmp_path, cookies_from_browser="firefox"))
+
+        header = await source.get_cookie_header()
+
+        assert header == "remixsid=secret-remix; foo=bar; session_cookie=sess"
+
+    @pytest.mark.asyncio
+    async def test_default_profile_missing_rejected(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(vk_cookies_module, "resolve_default_firefox_profile", lambda: None)
+        source = LocalFirefoxCookies(make_config(tmp_path, cookies_from_browser="firefox"))
+        with pytest.raises(VKCookieError) as exc_info:
+            await source.get_cookie_header()
+        assert exc_info.value.retryable is False
+
+    @pytest.mark.asyncio
+    async def test_missing_cookie_db_is_not_retryable(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        profile_dir = tmp_path / "Profile"
+        profile_dir.mkdir()
+        monkeypatch.setattr(browser_module, "_firefox_profiles_ini_paths", lambda: ())
+        source = LocalFirefoxCookies(make_config(profile_dir))
+        with pytest.raises(VKCookieError) as exc_info:
+            await source.get_cookie_header()
+        assert exc_info.value.retryable is False
+
+    @pytest.mark.asyncio
+    async def test_corrupt_cookie_db_is_retryable(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        profile_dir = tmp_path / "Profile"
+        profile_dir.mkdir()
+        (profile_dir / "cookies.sqlite").write_bytes(b"not a database")
+        monkeypatch.setattr(browser_module, "_firefox_profiles_ini_paths", lambda: ())
+        source = LocalFirefoxCookies(make_config(profile_dir))
+        with pytest.raises(VKCookieError) as exc_info:
+            await source.get_cookie_header()
+        assert exc_info.value.retryable is True
+
+    @pytest.mark.asyncio
+    async def test_refresh_restarts_browser(self, tmp_path: Path):
+        config = make_config(tmp_path)
+        source = LocalFirefoxCookies(config)
+        with patch.object(vk_cookies_module, "restart_browser", new_callable=AsyncMock) as mock_restart:
+            await source.refresh()
+        mock_restart.assert_awaited_once_with(config)
+
+    @pytest.mark.asyncio
+    async def test_temp_copy_removed_and_source_db_untouched(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        profile_dir = tmp_path / "Profile"
+        db_path = create_cookie_db(profile_dir)
+        before = db_path.read_bytes()
+        copy_dir = tmp_path / "copy"
+        copy_dir.mkdir()
+        monkeypatch.setattr(vk_cookies_module.tempfile, "mkdtemp", lambda prefix="": str(copy_dir))
+        monkeypatch.setattr(browser_module, "_firefox_profiles_ini_paths", lambda: ())
+        source = LocalFirefoxCookies(make_config(profile_dir))
+
+        await source.get_cookie_header()
+
+        assert db_path.read_bytes() == before
+        assert not copy_dir.exists()
