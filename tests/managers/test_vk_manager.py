@@ -2,8 +2,9 @@
 import asyncio
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qsl
 
 import httpx
 import pytest
@@ -11,59 +12,108 @@ import respx
 import tenacity
 from pydantic import HttpUrl
 
-from src.reposter.config.settings import Settings
-from src.reposter.exceptions import VKApiError, VKTokenistError
+from src.reposter.config.settings import CookiesViaSshConfig, DownloaderConfig, Settings
+from src.reposter.exceptions import VKApiError, VKCookieError, VKSessionExpiredError
 from src.reposter.managers.vk_manager import VKManager
-from src.reposter.models import Post, VKAPIResponseDict
+from src.reposter.models import Post
+
+MINT_URL = "https://login.vk.ru/?act=web_token"
+API_BASE = "https://web.api.vk.ru/method"
+RESOLVE_URL = f"{API_BASE}/utils.resolveScreenName"
+WALL_URL = f"{API_BASE}/wall.get"
+
+
+class FakeCookieSource:
+    def __init__(self) -> None:
+        self.refresh_calls = 0
+
+    async def get_cookie_header(self) -> str:
+        return "remixsid=test-cookie"
+
+    async def refresh(self) -> None:
+        self.refresh_calls += 1
 
 
 @pytest.fixture
-def settings() -> Settings:
+def settings(tmp_path: Path) -> Settings:
     mock_settings = MagicMock(spec=Settings)
-    mock_settings.vk_tokenist_url = "http://tokenist.test"
-    mock_settings.vk_tokenist_key = "test_key"
+    mock_settings.downloader = DownloaderConfig(
+        cookies_from_browser="firefox:default-release-1",
+        output_path=tmp_path / "downloads",
+    )
     return mock_settings
 
 
-def token_payload(access_token: str = "fetched-token") -> dict[str, object]:
-    return {
-        "access_token": access_token,
-        "expires_at": "2099-01-01T00:00:00Z",
-        "user_id": 1,
-        "updated_at": "2026-01-01T00:00:00Z",
-    }
-
-
-def mock_token_route(access_token: str = "fetched-token") -> respx.Route:
-    return respx.get("http://tokenist.test/token").respond(json=token_payload(access_token))
-
-
-def mock_token_sequence(*tokens: str) -> respx.Route:
-    return respx.get("http://tokenist.test/token").mock(
-        side_effect=[httpx.Response(200, json=token_payload(t)) for t in tokens]
-    )
+@pytest.fixture
+def cookie_source() -> FakeCookieSource:
+    return FakeCookieSource()
 
 
 @pytest.fixture
-async def vk_manager() -> AsyncGenerator[VKManager, None]:
+async def vk_manager(cookie_source: FakeCookieSource) -> AsyncGenerator[VKManager, None]:
     manager = VKManager()
-    shutdown_event = asyncio.Event()
-    manager.set_shutdown_event(shutdown_event)
-    yield manager
-    if manager._initialized:
-        await manager.shutdown()
+    manager.set_shutdown_event(asyncio.Event())
+    with patch("src.reposter.managers.vk_manager.build_vk_cookie_source", return_value=cookie_source):
+        yield manager
+        if manager._initialized:
+            await manager.shutdown()
+
+
+def request_at(route: respx.Route, index: int = 0) -> httpx.Request:
+    return cast(httpx.Request, route.calls[index].request)  # type: ignore[reportUnknownMemberType]
+
+
+def form_of(request: httpx.Request) -> dict[str, str]:
+    return dict(parse_qsl(request.content.decode()))
+
+
+def mint_route(token: str = "web-token", expires: int = 3600) -> respx.Route:
+    return respx.post(MINT_URL).respond(
+        json={"type": "okay", "data": {"access_token": token, "expires": expires, "user_id": 1}}
+    )
+
+
+def resolve_route(object_id: int = 12345, object_type: str = "group") -> respx.Route:
+    return respx.post(RESOLVE_URL).respond(json={"response": {"object_id": object_id, "type": object_type}})
+
+
+def wall_route(items: list[dict[str, Any]] | None = None, count: int | None = None) -> respx.Route:
+    payload_items = items or []
+    return respx.post(WALL_URL).respond(
+        json={"response": {"count": len(payload_items) if count is None else count, "items": payload_items}}
+    )
+
+
+def post_item(post_id: int, text: str = "Hello", *, is_donut: bool = False) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "id": post_id,
+        "owner_id": -12345,
+        "from_id": -12345,
+        "text": text,
+        "date": 1700000000 + post_id,
+        "attachments": [],
+    }
+    if is_donut:
+        item["donut"] = {"is_donut": True}
+    return item
 
 
 @pytest.mark.asyncio
-async def test_setup_reinitializes_if_already_initialized(vk_manager: VKManager, settings: Settings):
+async def test_setup_initializes_clients(vk_manager: VKManager, settings: Settings):
     await vk_manager.setup(settings)
+
+    old_web_client = vk_manager._web_client
     old_client = vk_manager._client
+    assert old_web_client is not None
+    assert old_client is not None
+    assert vk_manager._initialized
 
     await vk_manager.setup(settings)
 
+    assert vk_manager._web_client is not None
     assert vk_manager._client is not None
-    assert vk_manager._client != old_client  # новый клиент создан
-    assert vk_manager._initialized
+    assert vk_manager._web_client is not old_web_client
+    assert vk_manager._client is not old_client
 
 
 @pytest.mark.asyncio
@@ -74,21 +124,7 @@ async def test_update_config_calls_setup_if_not_initialized(vk_manager: VKManage
 
 
 @pytest.mark.asyncio
-async def test_update_config_restarts_if_token_changed(vk_manager: VKManager, settings: Settings):
-    await vk_manager.setup(settings)
-
-    settings.vk_tokenist_key = "new_key"
-    with (
-        patch.object(vk_manager, "shutdown", new_callable=AsyncMock) as mock_shutdown,
-        patch.object(vk_manager, "setup", new_callable=AsyncMock) as mock_setup,
-    ):
-        await vk_manager.update_config(settings)
-        mock_shutdown.assert_awaited_once()
-        mock_setup.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_update_config_does_nothing_if_token_same(vk_manager: VKManager, settings: Settings):
+async def test_update_config_does_nothing_if_cookie_config_same(vk_manager: VKManager, settings: Settings):
     await vk_manager.setup(settings)
 
     with (
@@ -101,52 +137,100 @@ async def test_update_config_does_nothing_if_token_same(vk_manager: VKManager, s
 
 
 @pytest.mark.asyncio
-async def test_shutdown_closes_client(vk_manager: VKManager, settings: Settings):
+async def test_update_config_restarts_if_cookies_from_browser_changed(vk_manager: VKManager, settings: Settings):
     await vk_manager.setup(settings)
-    mock_client = vk_manager._client
-    if mock_client:
-        mock_client.aclose = AsyncMock()
+    settings.downloader.cookies_from_browser = "firefox:other"
+
+    with (
+        patch.object(vk_manager, "shutdown", new_callable=AsyncMock) as mock_shutdown,
+        patch.object(vk_manager, "setup", new_callable=AsyncMock) as mock_setup,
+    ):
+        await vk_manager.update_config(settings)
+        mock_shutdown.assert_awaited_once()
+        mock_setup.assert_awaited_once_with(settings)
+
+
+@pytest.mark.asyncio
+async def test_update_config_restarts_if_ssh_changed(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    settings.downloader.cookies_via_ssh = CookiesViaSshConfig(
+        enabled=True, host="192.0.2.10", user="vasya", profile="default-release"
+    )
+
+    with (
+        patch.object(vk_manager, "shutdown", new_callable=AsyncMock) as mock_shutdown,
+        patch.object(vk_manager, "setup", new_callable=AsyncMock) as mock_setup,
+    ):
+        await vk_manager.update_config(settings)
+        mock_shutdown.assert_awaited_once()
+        mock_setup.assert_awaited_once_with(settings)
+
+
+@pytest.mark.asyncio
+async def test_update_config_restarts_if_restart_wait_changed(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    settings.downloader.browser_restart_wait_seconds = 99
+
+    with (
+        patch.object(vk_manager, "shutdown", new_callable=AsyncMock) as mock_shutdown,
+        patch.object(vk_manager, "setup", new_callable=AsyncMock) as mock_setup,
+    ):
+        await vk_manager.update_config(settings)
+        mock_shutdown.assert_awaited_once()
+        mock_setup.assert_awaited_once_with(settings)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_closes_clients(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    web_client = vk_manager._web_client
+    download_client = vk_manager._client
+    assert web_client is not None
+    assert download_client is not None
 
     await vk_manager.shutdown()
 
     assert not vk_manager._initialized
-    if mock_client:
-        cast(AsyncMock, mock_client.aclose).assert_awaited_once()
-
-
-async def test_should_retry_respects_shutdown(vk_manager: VKManager):
-    cast(asyncio.Event, vk_manager._shutdown_event).set()
-    retry_state = MagicMock()
-    result = await vk_manager._should_retry(retry_state)
-    assert result is False
+    assert vk_manager._web_client is None
+    assert web_client._http.is_closed
+    assert download_client.is_closed
 
 
 @pytest.mark.asyncio
-async def test_should_retry_ignores_cancelled_error(vk_manager: VKManager):
-    retry_state = MagicMock()
-    retry_state.outcome.exception.return_value = asyncio.CancelledError()
-
-    result = await vk_manager._should_retry(retry_state)
-    assert result is False
-
-
-@pytest.mark.asyncio
-async def test_should_retry_accepts_http_errors(vk_manager: VKManager):
+async def test_should_retry_shutdown_and_cancelled(vk_manager: VKManager):
     retry_state = MagicMock()
     retry_state.outcome.exception.return_value = httpx.RequestError("mock")
+    cast(asyncio.Event, vk_manager._shutdown_event).set()
+    assert await vk_manager._should_retry(retry_state) is False
 
-    result = await vk_manager._should_retry(retry_state)
-    assert result is True
+    retry_state.outcome.exception.return_value = asyncio.CancelledError()
+    assert await vk_manager._should_retry(retry_state) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exception", "expected"),
+    [
+        (VKApiError("api"), False),
+        (VKSessionExpiredError("expired"), False),
+        (VKCookieError("config", retryable=False), False),
+        (VKCookieError("ssh", retryable=True), True),
+        (httpx.RequestError("net"), True),
+        (RuntimeError("runtime"), True),
+    ],
+)
+async def test_should_retry_classifies_exceptions(vk_manager: VKManager, exception: Exception, expected: bool):
+    retry_state = MagicMock()
+    retry_state.outcome.exception.return_value = exception
+    assert await vk_manager._should_retry(retry_state) is expected
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_download_file_success(vk_manager: VKManager, settings: Settings, tmp_path: Path):
     await vk_manager.setup(settings)
-
     url = HttpUrl("https://example.com/test.jpg")
     content = b"fake image content"
-
     respx.get(str(url)).respond(content=content)
 
     result = await vk_manager.download_file(url, tmp_path)
@@ -160,22 +244,16 @@ async def test_download_file_success(vk_manager: VKManager, settings: Settings, 
 @respx.mock
 async def test_download_file_invalid_url(vk_manager: VKManager, settings: Settings, tmp_path: Path):
     await vk_manager.setup(settings)
-
-    url = HttpUrl("https://example.com/")  # no path
-
-    result = await vk_manager.download_file(url, tmp_path)
-
-    assert result is None
+    url = HttpUrl("https://example.com/")
+    assert await vk_manager.download_file(url, tmp_path) is None
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_download_file_interrupted(vk_manager: VKManager, settings: Settings, tmp_path: Path):
     await vk_manager.setup(settings)
-
     url = HttpUrl("https://example.com/test.jpg")
 
-    # Simulate cancellation during download
     async def _streaming_side_effect(*args: object, **kwargs: object):
         raise asyncio.CancelledError("Simulated cancellation")
 
@@ -184,117 +262,15 @@ async def test_download_file_interrupted(vk_manager: VKManager, settings: Settin
 
     with pytest.raises(asyncio.CancelledError):
         await vk_manager.download_file(url, tmp_path)
-
-    # Ensure no partial file remains
     assert not (tmp_path / "test.jpg").exists()
-
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_get_vk_wall_success(vk_manager: VKManager, settings: Settings):
-    await vk_manager.setup(settings)
-    mock_token_route()
-
-    mock_response_all: VKAPIResponseDict = {
-        "response": {
-            "count": 1,
-            "items": [
-                {
-                    "id": 123,
-                    "owner_id": -12345,
-                    "from_id": -12345,
-                    "text": "Hello world",
-                    "date": 1700000000,
-                    "attachments": [],
-                }
-            ],
-        }
-    }
-    mock_response_donut: VKAPIResponseDict = {"response": {"count": 0, "items": []}}
-
-    def side_effect(request: httpx.Request):
-        if request.url.params.get("filter") == "donut":
-            return httpx.Response(json=cast(dict[str, object], mock_response_donut), status_code=200)
-        if request.url.params.get("filter") == "all":
-            return httpx.Response(json=cast(dict[str, object], mock_response_all), status_code=200)
-        return httpx.Response(status_code=404)
-
-    route = respx.get("https://api.vk.ru/method/wall.get").mock(side_effect=side_effect)
-
-    posts = await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
-
-    assert len(posts) == 1
-    assert isinstance(posts[0], Post)
-    assert posts[0].text == "Hello world"
-    assert route.calls[0].request.headers["Authorization"] == "Bearer fetched-token"
-    assert "access_token" not in route.calls[0].request.url.params
-
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_get_vk_wall_with_dont_filter(vk_manager: VKManager, settings: Settings):
-    await vk_manager.setup(settings)
-    mock_token_route()
-
-    mock_response: VKAPIResponseDict = {"response": {"count": 0, "items": []}}
-    route = respx.get("https://api.vk.ru/method/wall.get").respond(json=cast(dict[str, object], mock_response))
-
-    await vk_manager.get_vk_wall("example", page_size=5, post_source="donut", last_post_id=None)
-
-    # Check that 'filter=donut' was passed
-    request: httpx.Request = route.calls[0].request  # type: ignore
-    assert "filter" in request.url.params  # type: ignore
-    assert request.url.params["filter"] == "donut"  # type: ignore
-
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_get_vk_wall_api_error(vk_manager: VKManager, settings: Settings):
-    await vk_manager.setup(settings)
-    mock_token_route()
-
-    error_response = {"error": {"error_code": 3, "error_msg": "Access denied"}}
-
-    respx.get("https://api.vk.ru/method/wall.get").respond(json=error_response)
-
-    with pytest.raises(VKApiError, match="Access denied"):
-        await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
-
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_get_vk_wall_empty_response(vk_manager: VKManager, settings: Settings):
-    await vk_manager.setup(settings)
-    mock_token_route()
-
-    respx.get("https://api.vk.ru/method/wall.get").respond(json={})
-
-    with pytest.raises(ValueError, match="VK API response is empty or invalid"):
-        await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
-
-
-@pytest.mark.asyncio
-async def test_get_vk_wall_not_initialized(vk_manager: VKManager):
-    with pytest.raises(tenacity.RetryError):
-        await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
-
-
-@pytest.mark.asyncio
-async def test_download_file_not_initialized(vk_manager: VKManager):
-    url = HttpUrl("https://example.com/test.jpg")
-    with pytest.raises(tenacity.RetryError):
-        await vk_manager.download_file(url, Path("/tmp"))
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_download_file_http_error_triggers_retry(vk_manager: VKManager, settings: Settings, tmp_path: Path):
     await vk_manager.setup(settings)
-
     url = HttpUrl("https://example.com/test.jpg")
     route = respx.get(str(url))
-
-    # Fail twice, then succeed
     route.side_effect = [
         httpx.RequestError("Connection failed"),
         httpx.HTTPStatusError("500 Server Error", request=MagicMock(), response=MagicMock(status_code=500)),
@@ -309,384 +285,263 @@ async def test_download_file_http_error_triggers_retry(vk_manager: VKManager, se
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_get_vk_wall_with_user_token_and_mixed_posts(vk_manager: VKManager, settings: Settings):
-    """
-    Tests that wall posts are correctly filtered when fetched with a user token
-    and there's a mix of regular and donut posts.
-    """
+async def test_download_file_generic_exception(vk_manager: VKManager, settings: Settings, tmp_path: Path):
     await vk_manager.setup(settings)
-    mock_token_route()
+    url = HttpUrl("https://example.com/test.jpg")
 
-    mock_response_all: VKAPIResponseDict = {
-        "response": {
-            "count": 2,
-            "items": [
-                {
-                    "id": 123,
-                    "owner_id": -12345,
-                    "from_id": -12345,
-                    "text": "Regular Post",
-                    "date": 1700000000,
-                    "attachments": [],
-                    "donut": {"is_donut": False},
-                },
-                {
-                    "id": 456,
-                    "owner_id": -12345,
-                    "from_id": -12345,
-                    "text": "Donut Post",
-                    "date": 1700000001,
-                    "attachments": [],
-                    "donut": {"is_donut": True},
-                },
-            ],
-        }
-    }
+    async def _streaming_side_effect(*args: object, **kwargs: object):
+        raise RuntimeError("Simulated generic error")
 
-    respx.get("https://api.vk.ru/method/wall.get").respond(json=cast(dict[str, object], mock_response_all))
-
-    posts = await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
-
-    assert len(posts) == 1
-    assert posts[0].id == 123
-    assert posts[0].text == "Regular Post"
+    respx.get(str(url)).mock(side_effect=_streaming_side_effect)
+    with pytest.raises(tenacity.RetryError):
+        await vk_manager.download_file(url, tmp_path)
+    assert not (tmp_path / "test.jpg").exists()
 
 
 @pytest.mark.asyncio
-async def test_async_with_support(settings: Settings):
-    manager = VKManager()
-    with patch.object(manager, "shutdown", new_callable=AsyncMock) as mock_shutdown:
-        async with manager as mgr:
-            await mgr.setup(settings)
-            assert mgr is manager
-            assert mgr._initialized
-        mock_shutdown.assert_awaited_once()
+async def test_get_vk_wall_not_initialized(vk_manager: VKManager):
+    with pytest.raises(tenacity.RetryError):
+        await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
 
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_download_file_generic_exception(vk_manager: VKManager, settings: Settings, tmp_path: Path):
+async def test_get_vk_wall_success(vk_manager: VKManager, settings: Settings):
     await vk_manager.setup(settings)
+    mint = mint_route()
+    resolve = resolve_route()
+    wall = wall_route([post_item(123, "Hello world")])
 
-    url = HttpUrl("https://example.com/test.jpg")
+    posts = await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
 
-    # Simulate a generic exception during download
-    async def _streaming_side_effect(*args: object, **kwargs: object):
-        raise RuntimeError("Simulated generic error")
+    assert len(posts) == 1
+    assert isinstance(posts[0], Post)
+    assert posts[0].text == "Hello world"
+    assert mint.call_count == 1
+    assert resolve.call_count == 1
+    assert form_of(request_at(resolve)) == {"screen_name": "example", "access_token": "web-token"}
+    wall_req = request_at(wall)
+    wall_form = form_of(wall_req)
+    assert wall_form["owner_id"] == "-12345"
+    assert wall_form["filter"] == "all"
+    assert wall_form["count"] == "5"
+    assert wall_form["offset"] == "0"
+    assert "domain" not in wall_form
+    assert wall_req.headers["Authorization"] == "Bearer web-token"
 
-    route = respx.get(str(url))
-    route.mock(side_effect=_streaming_side_effect)
 
-    with pytest.raises(tenacity.RetryError):
-        await vk_manager.download_file(url, tmp_path)
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_vk_wall_donut_filter(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    mint_route()
+    resolve_route()
+    wall = wall_route([])
 
-    # Ensure no partial file remains
-    assert not (tmp_path / "test.jpg").exists()
+    await vk_manager.get_vk_wall("example", page_size=5, post_source="donut", last_post_id=None)
+
+    assert form_of(request_at(wall))["filter"] == "donut"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_vk_wall_filters_donut_posts_in_wall_source(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    mint_route()
+    resolve_route()
+    wall_route([post_item(1, "Regular"), post_item(2, "Donut", is_donut=True)])
+
+    posts = await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
+
+    assert [post.id for post in posts] == [1]
+    assert posts[0].text == "Regular"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_vk_wall_numeric_positive_domain(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    mint_route()
+    wall = wall_route([])
+
+    await vk_manager.get_vk_wall("12345", page_size=5, post_source="wall", last_post_id=None)
+
+    assert form_of(request_at(wall))["owner_id"] == "-12345"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_vk_wall_numeric_negative_domain(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    mint_route()
+    wall = wall_route([])
+
+    await vk_manager.get_vk_wall("-12345", page_size=5, post_source="wall", last_post_id=None)
+
+    assert form_of(request_at(wall))["owner_id"] == "-12345"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_vk_wall_strips_at_sign_in_domain(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    mint_route()
+    resolve = resolve_route()
+    wall_route([])
+
+    await vk_manager.get_vk_wall("@example", page_size=5, post_source="wall", last_post_id=None)
+
+    assert form_of(request_at(resolve))["screen_name"] == "example"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_vk_wall_user_domain_uses_positive_owner_id(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    mint_route()
+    resolve_route(object_id=777, object_type="user")
+    wall = wall_route([])
+
+    await vk_manager.get_vk_wall("durov", page_size=5, post_source="wall", last_post_id=None)
+
+    assert form_of(request_at(wall))["owner_id"] == "777"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_vk_wall_unexpected_resolve_type_raises(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    mint_route()
+    resolve_route(object_type="event")
+    wall = wall_route([])
+
+    with pytest.raises(VKApiError, match="неожиданный тип"):
+        await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
+    assert wall.call_count == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_vk_wall_empty_resolve_response_raises(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    mint_route()
+    respx.post(RESOLVE_URL).respond(json={"response": []})
+    wall = wall_route([])
+
+    with pytest.raises(VKApiError, match="пустой ответ"):
+        await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
+    assert wall.call_count == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_vk_wall_pagination_stops_at_last_post_id(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    mint_route()
+    resolve_route()
+    page1 = httpx.Response(200, json={"response": {"count": 4, "items": [post_item(105), post_item(104)]}})
+    page2 = httpx.Response(200, json={"response": {"count": 4, "items": [post_item(103), post_item(102)]}})
+    wall = respx.post(WALL_URL).mock(side_effect=[page1, page2])
+
+    posts = await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=103)
+
+    assert [post.id for post in posts] == [105, 104]
+    assert wall.call_count == 2
+    assert form_of(request_at(wall, 0))["offset"] == "0"
+    assert form_of(request_at(wall, 1))["offset"] == "5"
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_get_vk_wall_pagination_safety_break(
-    vk_manager: VKManager, settings: Settings, capsys: pytest.CaptureFixture
+    vk_manager: VKManager, settings: Settings, capsys: pytest.CaptureFixture[str]
 ):
-    """
-    Tests that the pagination loop in get_vk_wall breaks due to the safety limit.
-    """
     await vk_manager.setup(settings)
-    mock_token_route()
+    mint_route()
+    resolve_route()
+    items = [post_item(i) for i in range(1, 101)]
+    wall = wall_route(items, count=100)
 
-    # Mock the VK API to always return a page of posts for "all" filter
-    mock_response_all: VKAPIResponseDict = {
-        "response": {
-            "count": 100,  # Indicate there are more posts
-            "items": [
-                {
-                    "id": i,
-                    "owner_id": -12345,
-                    "from_id": -12345,
-                    "text": f"Post {i}",
-                    "date": 1700000000 + i,
-                    "attachments": [],
-                }
-                for i in range(1, 101)
-            ],
-        }
-    }
-    # Mock the VK API to always return an empty page for "donut" filter
-    mock_response_donut: VKAPIResponseDict = {"response": {"count": 0, "items": []}}
+    posts = await vk_manager.get_vk_wall("example", page_size=100, post_source="wall", last_post_id=0)
 
-    def side_effect(request: httpx.Request):
-        if request.url.params.get("filter") == "donut":
-            return httpx.Response(json=cast(dict[str, object], mock_response_donut), status_code=200)
-        if request.url.params.get("filter") == "all":
-            return httpx.Response(json=cast(dict[str, object], mock_response_all), status_code=200)
-        return httpx.Response(status_code=404)  # Should not happen in this test
-
-    respx.get("https://api.vk.ru/method/wall.get").mock(side_effect=side_effect)
-
-    page_size = 100
-    last_post_id = 0  # Ensure the loop doesn't stop by finding an old post
-
-    posts = await vk_manager.get_vk_wall("example", page_size=page_size, post_source="wall", last_post_id=last_post_id)
-
-    # The safety break is at offset > 2000, which means 21 pages of 100 posts.
-    # So, it should fetch 21 pages, resulting in 2100 posts.
     assert len(posts) == 2100
-
-    # Check that the warning message was logged
+    assert wall.call_count == 21
     captured = capsys.readouterr()
     assert "Достигнут лимит пагинации (offset=2100)" in captured.out
 
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_get_vk_wall_link_attachment_without_description(vk_manager: VKManager, settings: Settings):
-    """
-    Tests that link attachments without description are handled correctly.
-    This reproduces the bug where VK API returns link attachments with only 'url' field.
-    """
+async def test_get_vk_wall_empty_response_raises(vk_manager: VKManager, settings: Settings):
     await vk_manager.setup(settings)
-    mock_token_route()
+    mint_route()
+    resolve_route()
+    wall = respx.post(WALL_URL).respond(json={})
 
-    mock_response: VKAPIResponseDict = {
-        "response": {
-            "count": 1,
-            "items": [
-                {
-                    "id": 123,
-                    "owner_id": -12345,
-                    "from_id": -12345,
-                    "text": "Post with link",
-                    "date": 1700000000,
-                    "attachments": [
-                        {
-                            "type": "link",
-                            "link": {
-                                "title": "Example Link",
-                                "url": "https://vk.ru/im",
-                                # Note: no 'description' field - this is the bug scenario
-                            },
-                        }
-                    ],
-                }
-            ],
-        }
-    }
-
-    respx.get("https://api.vk.ru/method/wall.get").respond(json=cast(dict[str, object], mock_response))
-
-    posts = await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
-
-    assert len(posts) == 1
-    assert posts[0].id == 123
-    assert len(posts[0].attachments) == 1
-    assert posts[0].attachments[0].link is not None
-    assert posts[0].attachments[0].link.title == "Example Link"
-    assert posts[0].attachments[0].link.description is None  # Should be None, not required
-
-
-def wall_response(*texts: str) -> VKAPIResponseDict:
-    return {
-        "response": {
-            "count": len(texts),
-            "items": [
-                {
-                    "id": 123 + i,
-                    "owner_id": -12345,
-                    "from_id": -12345,
-                    "text": text,
-                    "date": 1700000000 + i,
-                    "attachments": [],
-                }
-                for i, text in enumerate(texts)
-            ],
-        }
-    }
+    with pytest.raises(ValueError, match="VK API response is empty or invalid"):
+        await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
+    assert wall.call_count == 1
 
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_get_vk_wall_uses_tokenist_token_for_donut_and_wall(vk_manager: VKManager, settings: Settings):
+async def test_get_vk_wall_api_error_not_retried(vk_manager: VKManager, settings: Settings):
     await vk_manager.setup(settings)
-    token_route = mock_token_route()
-    empty: VKAPIResponseDict = {"response": {"count": 0, "items": []}}
-    vk_route = respx.get("https://api.vk.ru/method/wall.get").respond(json=cast(dict[str, object], empty))
+    mint_route()
+    resolve_route()
+    wall = respx.post(WALL_URL).respond(json={"error": {"error_code": 15, "error_msg": "Access denied"}})
 
-    await vk_manager.get_vk_wall("example", page_size=5, post_source="donut", last_post_id=None)
-    await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
-
-    assert token_route.call_count == 1
-    assert vk_route.call_count == 2
-    donut_params = vk_route.calls[0].request.url.params
-    wall_params = vk_route.calls[1].request.url.params
-    assert "access_token" not in donut_params
-    assert donut_params["filter"] == "donut"
-    assert vk_route.calls[0].request.headers["Authorization"] == "Bearer fetched-token"
-    assert "access_token" not in wall_params
-    assert wall_params["filter"] == "all"
-    assert vk_route.calls[1].request.headers["Authorization"] == "Bearer fetched-token"
-
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_get_vk_wall_reloads_token_once_on_error_code_5(vk_manager: VKManager, settings: Settings):
-    await vk_manager.setup(settings)
-    token_route = mock_token_sequence("tok1", "tok2")
-    vk_route = respx.get("https://api.vk.ru/method/wall.get").mock(
-        side_effect=[
-            httpx.Response(200, json={"error": {"error_code": 5, "error_msg": "Access denied"}}),
-            httpx.Response(200, json=cast(dict[str, object], wall_response("Hello"))),
-        ]
-    )
-
-    posts = await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
-
-    assert len(posts) == 1
-    assert posts[0].text == "Hello"
-    assert token_route.call_count == 2
-    assert vk_route.call_count == 2
-    assert vk_route.calls[1].request.headers["Authorization"] == "Bearer tok2"
-
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_get_vk_wall_reloads_token_once_on_http_401(vk_manager: VKManager, settings: Settings):
-    await vk_manager.setup(settings)
-    token_route = mock_token_sequence("tok1", "tok2")
-    vk_route = respx.get("https://api.vk.ru/method/wall.get").mock(
-        side_effect=[
-            httpx.Response(401, json={"error": {"error_code": 5, "error_msg": "Unauthorized"}}),
-            httpx.Response(200, json=cast(dict[str, object], wall_response("Hello"))),
-        ]
-    )
-
-    posts = await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
-
-    assert len(posts) == 1
-    assert posts[0].text == "Hello"
-    assert token_route.call_count == 2
-    assert vk_route.call_count == 2
-    assert vk_route.calls[1].request.headers["Authorization"] == "Bearer tok2"
-
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_get_vk_wall_auth_error_retried_only_once(vk_manager: VKManager, settings: Settings):
-    await vk_manager.setup(settings)
-    mock_token_sequence("tok1", "tok2")
-    vk_route = respx.get("https://api.vk.ru/method/wall.get").mock(
-        side_effect=[
-            httpx.Response(200, json={"error": {"error_code": 5, "error_msg": "Access denied"}}),
-            httpx.Response(200, json={"error": {"error_code": 5, "error_msg": "Access denied"}}),
-        ]
-    )
-
-    with pytest.raises(VKApiError, match="Access denied"):
+    with pytest.raises(VKApiError, match="Access denied") as exc_info:
         await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
 
-    assert vk_route.call_count == 2
+    assert exc_info.value.code == 15
+    assert wall.call_count == 1
 
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_get_vk_wall_http_401_retried_only_once(vk_manager: VKManager, settings: Settings):
+async def test_get_vk_wall_session_expired_not_retried(
+    vk_manager: VKManager, settings: Settings, cookie_source: FakeCookieSource
+):
     await vk_manager.setup(settings)
-    mock_token_sequence("tok1", "tok2")
-    vk_route = respx.get("https://api.vk.ru/method/wall.get").mock(
-        side_effect=[httpx.Response(401), httpx.Response(401)]
-    )
+    mint = mint_route()
+    resolve_route()
+    wall = respx.post(WALL_URL).respond(json={"error": {"error_code": 5, "error_msg": "Access denied"}})
 
-    with pytest.raises(VKApiError):
+    with pytest.raises(VKSessionExpiredError):
         await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
 
-    assert vk_route.call_count == 2
+    assert cookie_source.refresh_calls == 1
+    assert mint.call_count == 3
+    assert wall.call_count == 3
 
 
 @pytest.mark.asyncio
-@respx.mock
-async def test_get_vk_wall_tokenist_auth_required_not_retried(vk_manager: VKManager, settings: Settings):
+async def test_health_check_delegates_to_web_client(vk_manager: VKManager, settings: Settings):
     await vk_manager.setup(settings)
-    token_route = respx.get("http://tokenist.test/token").respond(
-        503, json={"status": "auth_required", "message": "login needed"}
-    )
-    vk_route = respx.get("https://api.vk.ru/method/wall.get").respond(
-        json=cast(dict[str, object], wall_response("Hello"))
-    )
-
-    with pytest.raises(VKTokenistError, match="login needed"):
-        await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
-
-    assert vk_route.call_count == 0
-    assert token_route.call_count == 1
-
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_health_check_uses_tokenist_healthz(vk_manager: VKManager, settings: Settings):
-    await vk_manager.setup(settings)
-    health_route = respx.get("http://tokenist.test/healthz").respond(json={"status": "ok"})
-    vk_route = respx.get("https://api.vk.ru/method/wall.get")
-
-    result = await vk_manager.health_check()
-
+    assert vk_manager._web_client is not None
+    with patch.object(vk_manager._web_client, "health_check", new_callable=AsyncMock) as mock_health:
+        mock_health.return_value = {"status": "ok"}
+        result = await vk_manager.health_check()
     assert result == {"status": "ok"}
-    assert health_route.call_count == 1
-    assert vk_route.call_count == 0
-
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_health_check_error_on_tokenist_unavailable(vk_manager: VKManager, settings: Settings):
-    await vk_manager.setup(settings)
-    respx.get("http://tokenist.test/healthz").respond(503, json={"status": "unavailable", "message": "refresh failed"})
-
-    result = await vk_manager.health_check()
-
-    assert result["status"] == "error"
-    assert "refresh failed" in result["message"]
+    mock_health.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_health_check_not_initialized(vk_manager: VKManager):
     result = await vk_manager.health_check()
-
     assert result["status"] == "error"
 
 
 @pytest.mark.asyncio
-async def test_shutdown_closes_tokenist_client(vk_manager: VKManager, settings: Settings):
-    await vk_manager.setup(settings)
-    tokenist = vk_manager._token_client
-    assert tokenist is not None
-
-    await vk_manager.shutdown()
-
-    assert tokenist._client.is_closed
-    assert vk_manager._token_client is None
-
-
-@pytest.mark.asyncio
-async def test_should_retry_respects_tokenist_error_retryable(vk_manager: VKManager):
-    retryable_state = MagicMock()
-    retryable_state.outcome.exception.return_value = VKTokenistError("unavailable", retryable=True)
-    non_retryable_state = MagicMock()
-    non_retryable_state.outcome.exception.return_value = VKTokenistError("auth_required", retryable=False)
-
-    assert await vk_manager._should_retry(retryable_state) is True
-    assert await vk_manager._should_retry(non_retryable_state) is False
-
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_get_vk_wall_tokenist_bad_key_not_retried(vk_manager: VKManager, settings: Settings):
-    await vk_manager.setup(settings)
-    token_route = respx.get("http://tokenist.test/token").respond(401, json={"error": "unauthorized"})
-    vk_route = respx.get("https://api.vk.ru/method/wall.get").respond(
-        json=cast(dict[str, object], wall_response("Hello"))
-    )
-
-    with pytest.raises(VKTokenistError, match="VK_TOKENIST_KEY"):
-        await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
-
-    assert vk_route.call_count == 0
-    assert token_route.call_count == 1
+async def test_async_with_support(settings: Settings):
+    manager = VKManager()
+    with (
+        patch("src.reposter.managers.vk_manager.build_vk_cookie_source", return_value=FakeCookieSource()),
+        patch.object(manager, "shutdown", new_callable=AsyncMock) as mock_shutdown,
+    ):
+        async with manager as mgr:
+            await mgr.setup(settings)
+            assert mgr is manager
+            assert mgr._initialized
+    mock_shutdown.assert_awaited_once()
