@@ -45,7 +45,6 @@ class TestSettingsValidation:
     def test_settings_empty_bindings(self, monkeypatch: MonkeyPatch):
         """Test validation error when settings have empty bindings."""
         # Mock environment variables
-        monkeypatch.setenv("VK_TOKENIST_KEY", "test_token")
         monkeypatch.setenv("TELEGRAM_API_ID", "12345")
         monkeypatch.setenv("TELEGRAM_API_HASH", "test_hash")
 
@@ -117,7 +116,6 @@ class TestSettingsValidation:
     def test_settings_valid_creation(self, monkeypatch: MonkeyPatch):
         """Test creating valid settings."""
         # Mock environment variables
-        monkeypatch.setenv("VK_TOKENIST_KEY", "test_token")
         monkeypatch.setenv("TELEGRAM_API_ID", "12345")
         monkeypatch.setenv("TELEGRAM_API_HASH", "test_hash")
 
@@ -139,61 +137,27 @@ class TestSettingsValidation:
             assert len(settings.bindings) == 1
             assert "test_binding" in settings.bindings
 
-    def test_settings_tokenist_url_default(self, monkeypatch: MonkeyPatch):
-        monkeypatch.setenv("VK_TOKENIST_KEY", "test_key")
-        monkeypatch.setenv("TELEGRAM_API_ID", "12345")
-        monkeypatch.setenv("TELEGRAM_API_HASH", "test_hash")
-
-        with patch("src.reposter.config.settings.Settings.YamlConfigSource") as mock_yaml_source:
-            mock_yaml_source.return_value.return_value = {}
-            settings = Settings(
-                bindings={
-                    "b": BindingConfig(
-                        vk=VKConfig(domain="d"),
-                        telegram=TelegramConfig(channel_ids=["@c"]),
-                    )
-                },
-            )  # type: ignore[call-arg]
-
-        assert settings.vk_tokenist_key == "test_key"
-        assert settings.vk_tokenist_url == "http://127.0.0.1:8765"
-
-    def test_settings_tokenist_url_custom(self, monkeypatch: MonkeyPatch):
-        monkeypatch.setenv("VK_TOKENIST_KEY", "test_key")
-        monkeypatch.setenv("VK_TOKENIST_URL", "https://tokenist.example.ts.net")
-        monkeypatch.setenv("TELEGRAM_API_ID", "12345")
-        monkeypatch.setenv("TELEGRAM_API_HASH", "test_hash")
-
-        with patch("src.reposter.config.settings.Settings.YamlConfigSource") as mock_yaml_source:
-            mock_yaml_source.return_value.return_value = {}
-            settings = Settings(
-                bindings={
-                    "b": BindingConfig(
-                        vk=VKConfig(domain="d"),
-                        telegram=TelegramConfig(channel_ids=["@c"]),
-                    )
-                },
-            )  # type: ignore[call-arg]
-
-        assert settings.vk_tokenist_url == "https://tokenist.example.ts.net"
-
-    def test_settings_tokenist_key_required(self, monkeypatch: MonkeyPatch):
+    def test_settings_loads_without_vk_tokenist_env(self, monkeypatch: MonkeyPatch):
         monkeypatch.delenv("VK_TOKENIST_KEY", raising=False)
+        monkeypatch.delenv("VK_TOKENIST_URL", raising=False)
         monkeypatch.setenv("TELEGRAM_API_ID", "12345")
         monkeypatch.setenv("TELEGRAM_API_HASH", "test_hash")
 
         with patch("src.reposter.config.settings.Settings.YamlConfigSource") as mock_yaml_source:
             mock_yaml_source.return_value.return_value = {}
-            with pytest.raises(ValidationError) as exc_info:
-                Settings(
-                    bindings={
-                        "b": BindingConfig(
-                            vk=VKConfig(domain="d"),
-                            telegram=TelegramConfig(channel_ids=["@c"]),
-                        )
-                    },
-                )  # type: ignore[call-arg]
-            assert "VK_TOKENIST_KEY" in str(exc_info.value)
+            settings = Settings(
+                bindings={
+                    "b": BindingConfig(
+                        vk=VKConfig(domain="d"),
+                        telegram=TelegramConfig(channel_ids=["@c"]),
+                    )
+                },
+            )  # type: ignore[call-arg]
+
+        assert settings.telegram_api_id == 12345
+        assert settings.telegram_api_hash == "test_hash"
+        assert "vk_tokenist_key" not in Settings.model_fields
+        assert "vk_tokenist_url" not in Settings.model_fields
 
     def test_binding_config_with_telegram_only(self):
         """Test binding config with only telegram target."""
@@ -349,7 +313,6 @@ class TestCookiesViaSsh:
         assert cfg.extra_ssh_args == ["-J", "jump@host"]
 
     def test_settings_yaml_passthrough(self, monkeypatch: MonkeyPatch):
-        monkeypatch.setenv("VK_TOKENIST_KEY", "test_token")
         monkeypatch.setenv("TELEGRAM_API_ID", "12345")
         monkeypatch.setenv("TELEGRAM_API_HASH", "test_hash")
         with patch("src.reposter.config.settings.Settings.YamlConfigSource") as mock_yaml_source:

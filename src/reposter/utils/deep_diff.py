@@ -6,7 +6,6 @@ Comparable = BaseModel | dict[str, Any] | list[Any] | str | int | float | bool |
 
 SENSITIVE_KEYS: frozenset[str] = frozenset(
     {
-        "vk_tokenist_key",
         "telegram_api_hash",
         "access_token",
         "refresh_token",

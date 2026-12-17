@@ -142,8 +142,6 @@ class DownloaderConfig(BaseModel):
 
 
 class Settings(BaseSettings):
-    vk_tokenist_key: str = Field(..., alias="VK_TOKENIST_KEY")
-    vk_tokenist_url: str = Field(default="http://127.0.0.1:8765", alias="VK_TOKENIST_URL")
     telegram_api_id: int = Field(..., alias="TELEGRAM_API_ID")
     telegram_api_hash: str = Field(..., alias="TELEGRAM_API_HASH")
 
@@ -242,5 +240,5 @@ class Settings(BaseSettings):
 
 if __name__ == "__main__":
     settings = Settings.load()
-    sensitive = {"vk_tokenist_key", "telegram_api_hash"}
+    sensitive = {"telegram_api_hash"}
     log(f"⚙️ {str(settings.model_dump(exclude=sensitive))}")
