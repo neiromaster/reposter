@@ -171,6 +171,53 @@ class TestLocalFirefoxCookies:
         assert exc_info.value.retryable is True
 
     @pytest.mark.asyncio
+    async def test_reads_cookies_while_db_is_exclusively_locked(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        profile_dir = tmp_path / "Profile"
+        db_path = create_cookie_db(profile_dir)
+        monkeypatch.setattr(browser_module, "_firefox_profiles_ini_paths", lambda: ())
+        lock = sqlite3.connect(db_path)
+        try:
+            lock.execute("BEGIN EXCLUSIVE")
+            source = LocalFirefoxCookies(make_config(profile_dir))
+            header = await source.get_cookie_header()
+        finally:
+            lock.rollback()
+            lock.close()
+
+        assert "remixsid=secret-remix" in header
+
+    @pytest.mark.asyncio
+    async def test_reads_cookies_from_wal_and_shm_copy(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        profile_dir = tmp_path / "Profile"
+        profile_dir.mkdir()
+        db_path = profile_dir / "cookies.sqlite"
+        connection = sqlite3.connect(db_path)
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA wal_autocheckpoint=0")
+            connection.execute(
+                "CREATE TABLE moz_cookies ("
+                "id INTEGER PRIMARY KEY, host TEXT, path TEXT, isSecure INTEGER, isHttpOnly INTEGER, "
+                "expiry INTEGER, name TEXT, value TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO moz_cookies (host, path, isSecure, isHttpOnly, expiry, name, value) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (".vk.ru", "/", 1, 1, int(time.time()) + 3600, "remixsid", "wal-remix"),
+            )
+            connection.commit()
+            assert (profile_dir / "cookies.sqlite-wal").is_file()
+            assert (profile_dir / "cookies.sqlite-shm").is_file()
+            monkeypatch.setattr(browser_module, "_firefox_profiles_ini_paths", lambda: ())
+            source = LocalFirefoxCookies(make_config(profile_dir))
+
+            header = await source.get_cookie_header()
+        finally:
+            connection.close()
+
+        assert header == "remixsid=wal-remix"
+
+    @pytest.mark.asyncio
     async def test_refresh_restarts_browser(self, tmp_path: Path):
         config = make_config(tmp_path)
         source = LocalFirefoxCookies(config)

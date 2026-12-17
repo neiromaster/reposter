@@ -81,6 +81,14 @@ class VKManager(BaseManager):
             return
 
         log("🌐 [VK] Конфигурация изменилась, перезапуск...", indent=1)
+        try:
+            build_vk_cookie_source(settings.downloader)
+        except Exception as e:
+            log(
+                f"⚠️ [VK] Не удалось применить новую конфигурацию кук: {e}. Оставляю прежнюю.",
+                indent=1,
+            )
+            return
         await self.shutdown()
         await self.setup(settings)
 

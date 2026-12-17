@@ -80,7 +80,10 @@ class VKWebClient:
             raise VKSessionExpiredError(f"VK отклонил сессию при минте web-токена (HTTP {resp.status_code})")
         resp.raise_for_status()
 
-        raw: Any = resp.json()
+        try:
+            raw: Any = resp.json()
+        except ValueError as exc:
+            raise httpx.DecodingError("VK: некорректный ответ при минте web-токена") from exc
         payload = cast(dict[str, Any], raw) if isinstance(raw, dict) else None
         data_raw = payload.get("data") if payload is not None else None
         data = cast(dict[str, Any], data_raw) if isinstance(data_raw, dict) else {}
@@ -116,19 +119,37 @@ class VKWebClient:
         if resp.status_code in (401, 403):
             return "auth", None
         resp.raise_for_status()
-        raw: Any = resp.json()
+        try:
+            raw: Any = resp.json()
+        except ValueError as exc:
+            raise httpx.DecodingError(f"{method}: некорректный ответ VK") from exc
         envelope = cast(dict[str, Any], raw) if isinstance(raw, dict) else None
         if envelope is None:
             raise VKApiError(f"{method}: некорректный ответ VK")
         error_raw = envelope.get("error")
         if isinstance(error_raw, dict):
             error = cast(dict[str, Any], error_raw)
-            code = int(error.get("error_code", 0))
+            code = self._parse_error_code(cast(object, error.get("error_code")))
+            if code is None:
+                raise VKApiError(f"{method}: неизвестный ответ VK", code=None)
             message = str(error.get("error_msg", ""))
             if code in AUTH_ERROR_CODES:
                 return "auth", None
             raise VKApiError(f"{method}: код {code}: {message}", code=code)
         return "ok", envelope.get("response")
+
+    @staticmethod
+    def _parse_error_code(value: object) -> int | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            try:
+                return int(value)
+            except ValueError:
+                return None
+        return None
 
     async def _ensure_token_with_refresh_locked(self, force: bool, refreshed: bool) -> tuple[str, bool]:
         try:

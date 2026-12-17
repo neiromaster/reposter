@@ -181,6 +181,30 @@ async def test_update_config_restarts_if_restart_wait_changed(vk_manager: VKMana
 
 
 @pytest.mark.asyncio
+async def test_update_config_invalid_cookie_spec_keeps_old_client(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    old_web_client = vk_manager._web_client
+    old_cookie_source = vk_manager._cookie_source
+    settings.downloader.cookies_from_browser = "chrome:Default"
+
+    with (
+        patch(
+            "src.reposter.managers.vk_manager.build_vk_cookie_source",
+            side_effect=VKCookieError("Для VK нужны куки Firefox", retryable=False),
+        ),
+        patch.object(vk_manager, "shutdown", new_callable=AsyncMock) as mock_shutdown,
+        patch.object(vk_manager, "setup", new_callable=AsyncMock) as mock_setup,
+    ):
+        await vk_manager.update_config(settings)
+        mock_shutdown.assert_not_awaited()
+        mock_setup.assert_not_awaited()
+
+    assert vk_manager._initialized
+    assert vk_manager._web_client is old_web_client
+    assert vk_manager._cookie_source is old_cookie_source
+
+
+@pytest.mark.asyncio
 async def test_shutdown_closes_clients(vk_manager: VKManager, settings: Settings):
     await vk_manager.setup(settings)
     web_client = vk_manager._web_client
@@ -481,6 +505,25 @@ async def test_get_vk_wall_empty_response_raises(vk_manager: VKManager, settings
     with pytest.raises(ValueError, match="VK API response is empty or invalid"):
         await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
     assert wall.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_vk_wall_retries_non_json_response(vk_manager: VKManager, settings: Settings):
+    await vk_manager.setup(settings)
+    mint_route()
+    resolve_route()
+    wall = respx.post(WALL_URL).mock(
+        side_effect=[
+            httpx.Response(200, text="<html>anti-ddos</html>"),
+            httpx.Response(200, json={"response": {"count": 1, "items": [post_item(1)]}}),
+        ]
+    )
+
+    posts = await vk_manager.get_vk_wall("example", page_size=5, post_source="wall", last_post_id=None)
+
+    assert [post.id for post in posts] == [1]
+    assert wall.call_count == 2
 
 
 @pytest.mark.asyncio
