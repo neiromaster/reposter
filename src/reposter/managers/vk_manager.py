@@ -4,7 +4,7 @@ import asyncio
 from asyncio import Event
 from pathlib import Path
 from types import TracebackType
-from typing import Any, final
+from typing import Any, cast, final
 
 import anyio
 import httpx
@@ -18,25 +18,36 @@ from tenacity import (
 )
 
 from ..config.settings import Settings
-from ..exceptions import VKApiError, VKTokenistError
+from ..exceptions import VKApiError, VKCookieError, VKSessionExpiredError
 from ..interfaces.base_manager import BaseManager
-from ..models import Post, VKAPIResponseDict, WallGetResponse
-from ..services.vk_tokenist import VKTokenistClient
+from ..models import Post, WallGetResponse
+from ..services.vk_web import VKWebClient
 from ..utils.log import log
+from ..utils.vk_cookies import VKCookieSource, build_vk_cookie_source
 
 
 class VKManager(BaseManager):
     def __init__(self) -> None:
         super().__init__()
         self._initialized: bool = False
-        self._token_client: VKTokenistClient | None = None
-        self._tokenist_url: str = ""
-        self._tokenist_key: str = ""
+        self._cookie_source: VKCookieSource | None = None
+        self._web_client: VKWebClient | None = None
+        self._cookie_config: tuple[object, ...] | None = None
         self._client: httpx.AsyncClient | None = None
 
     def set_shutdown_event(self, event: Event) -> None:
         """Sets the shutdown event from the AppManager."""
         super().set_shutdown_event(event)
+
+    @staticmethod
+    def _cookie_config_snapshot(settings: Settings) -> tuple[object, ...]:
+        downloader = settings.downloader
+        return (
+            downloader.cookies_from_browser,
+            downloader.browser,
+            downloader.cookies_via_ssh.model_dump(),
+            downloader.browser_restart_wait_seconds,
+        )
 
     async def setup(self, settings: Settings) -> None:
         """Initializes the VK user manager and the HTTP client."""
@@ -46,9 +57,9 @@ class VKManager(BaseManager):
 
         log("🌐 [VK] Запуск...", indent=1)
 
-        self._tokenist_url = settings.vk_tokenist_url
-        self._tokenist_key = settings.vk_tokenist_key
-        self._token_client = VKTokenistClient(self._tokenist_url, self._tokenist_key)
+        self._cookie_source = build_vk_cookie_source(settings.downloader)
+        self._web_client = VKWebClient(self._cookie_source)
+        self._cookie_config = self._cookie_config_snapshot(settings)
 
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(10.0, connect=5.0),
@@ -65,7 +76,7 @@ class VKManager(BaseManager):
             await self.setup(settings)
             return
 
-        if self._tokenist_url == settings.vk_tokenist_url and self._tokenist_key == settings.vk_tokenist_key:
+        if self._cookie_config == self._cookie_config_snapshot(settings):
             log("🌐 [VK] Конфигурация обновлена, без изменений.", indent=1)
             return
 
@@ -78,11 +89,14 @@ class VKManager(BaseManager):
         if not self._initialized:
             return
         log("🌐 [VK] Завершение работы...", indent=1)
-        if self._token_client is not None:
-            await self._token_client.close()
-            self._token_client = None
+        if self._web_client is not None:
+            await self._web_client.close()
+            self._web_client = None
+        self._cookie_source = None
+        self._cookie_config = None
         if self._client and not self._client.is_closed:
             await self._client.aclose()
+        self._client = None
         self._initialized = False
         log("🌐 [VK] Остановлен.", indent=1)
 
@@ -109,10 +123,10 @@ class VKManager(BaseManager):
             return False
         exc = retry_state.outcome.exception()
 
-        if isinstance(exc, VKApiError):
+        if isinstance(exc, (VKApiError, VKSessionExpiredError)):
             return False
 
-        if isinstance(exc, VKTokenistError):
+        if isinstance(exc, VKCookieError):
             return exc.retryable
 
         if isinstance(exc, asyncio.CancelledError):
@@ -173,13 +187,13 @@ class VKManager(BaseManager):
         return await _download()
 
     async def health_check(self) -> dict[str, Any]:
-        """Performs a health check via the vk-tokenist service."""
-        if not self._initialized or not self._client or self._token_client is None:
+        """Checks that a VK web token can be minted from the configured cookies."""
+        if not self._initialized or self._web_client is None:
             return {"status": "error", "message": "VKManager not initialized"}
 
-        log("🩺 [VK] Проверка состояния vk-tokenist...", indent=1)
+        log("🩺 [VK] Проверка состояния VK web-сессии...", indent=1)
         try:
-            result = await self._token_client.health_check()
+            result = await self._web_client.health_check()
         except Exception as e:
             log(f"🩺 [VK] Ошибка: {e}", indent=1)
             return {"status": "error", "message": str(e)}
@@ -190,44 +204,60 @@ class VKManager(BaseManager):
             log(f"🩺 [VK] Ошибка: {result.get('message')}", indent=1)
         return result
 
-    async def _request_wall_page(self, base_params: dict[str, Any]) -> VKAPIResponseDict:
-        """Requests one wall.get page, reloading the token once on authorization errors."""
-        if self._client is None:
-            raise RuntimeError("Client not initialized. Call setup() first.")
-        if self._token_client is None:
-            raise RuntimeError("Token client not initialized. Call setup() first.")
+    async def _resolve_owner_id(self, domain: str) -> int:
+        """Resolves a VK domain to a wall owner_id (negative for groups)."""
 
-        for attempt in range(2):
-            token = await self._token_client.get_token(force=attempt > 0)
-            params = {**base_params, "v": "5.199"}
-            resp = await self._client.get(
-                "https://api.vk.ru/method/wall.get",
-                params=params,
-                headers={"Authorization": f"Bearer {token}"},
+        @retry(
+            wait=wait_exponential(multiplier=2, min=2, max=10),
+            stop=stop_after_attempt(3),
+            retry=self._should_retry,
+            before_sleep=self._before_sleep,
+            retry_error_cls=RetryError,
+        )
+        async def _resolve() -> int:
+            if self._web_client is None:
+                raise RuntimeError("Client not initialized. Call setup() first.")
+
+            raw_domain = domain.strip()
+            if raw_domain.startswith("@"):
+                raw_domain = raw_domain[1:]
+
+            try:
+                numeric = int(raw_domain)
+            except ValueError:
+                pass
+            else:
+                return numeric if numeric < 0 else -numeric
+
+            response = await self._web_client.call(
+                "utils.resolveScreenName",
+                {"screen_name": raw_domain},
             )
+            if not isinstance(response, dict):
+                raise VKApiError(f"utils.resolveScreenName({raw_domain}): пустой ответ")
+            data = cast(dict[str, Any], response)
+            object_id = data.get("object_id")
+            object_type = data.get("type")
+            if not isinstance(object_id, int) or isinstance(object_id, bool) or not isinstance(object_type, str):
+                raise VKApiError(f"utils.resolveScreenName({raw_domain}): пустой ответ")
+            if object_type == "group":
+                return -object_id
+            if object_type == "user":
+                return object_id
+            raise VKApiError(f"utils.resolveScreenName({raw_domain}): неожиданный тип {object_type}")
 
-            if resp.status_code == 401:
-                if attempt == 0:
-                    log("🔄 [VK] Токен отклонён (HTTP 401), обновляю и повторяю...", indent=1)
-                    continue
-                raise VKApiError("VK API Error: unauthorized (HTTP 401)")
+        return await _resolve()
 
-            resp.raise_for_status()
-            data: VKAPIResponseDict = resp.json()
-
-            error = data.get("error")
-            if error:
-                if error["error_code"] == 5 and attempt == 0:
-                    log("🔄 [VK] Токен отклонён (код 5), обновляю и повторяю...", indent=1)
-                    continue
-                raise VKApiError(f"VK API Error: {error['error_msg']}")
-
-            return data
-
-        raise VKApiError("VK API Error: unauthorized after token reload")
+    async def _request_wall_page(self, owner_id: int, params: dict[str, Any]) -> Any:
+        """Requests one wall.get page through the web-session client."""
+        if self._web_client is None:
+            raise RuntimeError("Client not initialized. Call setup() first.")
+        form = {**{str(key): str(value) for key, value in params.items()}, "owner_id": str(owner_id)}
+        return await self._web_client.call("wall.get", form)
 
     async def get_vk_wall(self, domain: str, page_size: int, post_source: str, last_post_id: int | None) -> list[Post]:
         """Requests posts from a VK wall (or Donut) with retry and cancellation."""
+        owner_id = await self._resolve_owner_id(domain)
 
         @retry(
             wait=wait_exponential(multiplier=2, min=2, max=10),
@@ -237,9 +267,7 @@ class VKManager(BaseManager):
             retry_error_cls=RetryError,
         )
         async def _get_wall_posts_page(params: dict[str, Any]) -> list[Post]:
-            data = await self._request_wall_page(params)
-
-            response_data = data.get("response")
+            response_data = await self._request_wall_page(owner_id, params)
             if not response_data:
                 raise ValueError("VK API response is empty or invalid.")
 
@@ -283,17 +311,11 @@ class VKManager(BaseManager):
 
         if post_source == "donut":
             log(f"🔍 [VK] Собираю посты из VK Donut: {domain}...", indent=1)
-            params = {
-                "domain": domain,
-                "filter": "donut",
-            }
+            params = {"filter": "donut"}
             return await _get_all_new_posts(params)
 
         # post_source == "wall"
         log(f"🔍 [VK] Собираю посты со стены (с фильтрацией Donut): {domain}...", indent=1)
-        params = {
-            "domain": domain,
-            "filter": "all",
-        }
+        params = {"filter": "all"}
         all_posts = await _get_all_new_posts(params)
         return [post for post in all_posts if not (post.donut and post.donut.is_donut)]
