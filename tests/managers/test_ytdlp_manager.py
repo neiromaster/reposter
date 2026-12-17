@@ -328,7 +328,7 @@ async def test_warns_when_process_survives_close(ytdlp_manager: YTDLPManager, se
         patch("subprocess.run"),
         patch("subprocess.Popen"),
         patch("asyncio.sleep", AsyncMock()),
-        patch("src.reposter.managers.ytdlp_manager.log") as mock_log,
+        patch("src.reposter.utils.browser_restart.log") as mock_log,
     ):
         await ytdlp_manager.restart_browser()
 
