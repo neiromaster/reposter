@@ -35,6 +35,10 @@ _CACHE_FILE_NAME: Final[str] = "reposter-ssh-cookies.txt"
 class CookieFetchError(RuntimeError):
     """Raised when cookies cannot be fetched from the remote machine."""
 
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
 
 @dataclass(frozen=True)
 class CookieRow:
@@ -170,15 +174,18 @@ def _write_netscape_file(cache_path: Path, rows: list[CookieRow]) -> None:
     os.replace(tmp_path, cache_path)
 
 
-async def fetch_cookies_via_ssh(cfg: CookiesViaSshConfig, cache_path: Path) -> Path:
-    """Fetches Firefox cookies from the remote machine into a Netscape cookies.txt."""
+async def fetch_cookie_rows_via_ssh(cfg: CookiesViaSshConfig) -> list[CookieRow]:
+    """Fetches Firefox cookies from the remote machine and returns the parsed rows."""
     tmp_dir = Path(tempfile.mkdtemp(prefix="reposter-ssh-cookies-"))
     try:
         ini_local = tmp_dir / "profiles.ini"
         await _run_command(_build_scp_command(cfg, f"{_REMOTE_FIREFOX_DIR}/profiles.ini", ini_local))
         resolved = resolve_firefox_profile(cfg.profile, ini_path=ini_local)
         if resolved is None:
-            raise CookieFetchError(f"Профиль Firefox {cfg.profile!r} не найден в profiles.ini на {cfg.host}")
+            raise CookieFetchError(
+                f"Профиль Firefox {cfg.profile!r} не найден в profiles.ini на {cfg.host}",
+                retryable=False,
+            )
 
         remote_db = _remote_cookie_db_paths(resolved.path, ini_local.parent)
         db_local = tmp_dir / "cookies.sqlite"
@@ -188,18 +195,28 @@ async def fetch_cookies_via_ssh(cfg: CookiesViaSshConfig, cache_path: Path) -> P
             with contextlib.suppress(CookieFetchError):
                 await _run_command(_build_scp_command(cfg, f"{remote_db}{suffix}", tmp_dir / f"cookies.sqlite{suffix}"))
 
-        rows = _read_cookie_rows(db_local)
-        if not rows:
-            msg = f"В cookies.sqlite на {cfg.host} нет действующих кук — выполните вход в VK на удалённой машине"
-            raise CookieFetchError(msg)
-        _write_netscape_file(cache_path, rows)
-        return cache_path
+        return _read_cookie_rows(db_local)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+async def fetch_cookies_via_ssh(cfg: CookiesViaSshConfig, cache_path: Path) -> Path:
+    """Fetches Firefox cookies from the remote machine into a Netscape cookies.txt."""
+    rows = await fetch_cookie_rows_via_ssh(cfg)
+    if not rows:
+        msg = f"В cookies.sqlite на {cfg.host} нет действующих кук — выполните вход в VK на удалённой машине"
+        raise CookieFetchError(msg)
+    _write_netscape_file(cache_path, rows)
+    return cache_path
+
+
+async def open_vk_tab_via_ssh(cfg: CookiesViaSshConfig) -> None:
+    """Opens vk.com in the remote Firefox to refresh the VK session cookies."""
+    await _run_command(_build_ssh_command(cfg, _build_open_tab_command(cfg)))
+
+
 async def refresh_cookies_via_ssh(cfg: CookiesViaSshConfig, cache_path: Path, *, wait_seconds: int) -> Path:
     """Refreshes cookies: opens vk.com in the remote Firefox, waits, re-fetches."""
-    await _run_command(_build_ssh_command(cfg, _build_open_tab_command(cfg)))
+    await open_vk_tab_via_ssh(cfg)
     await asyncio.sleep(wait_seconds)
     return await fetch_cookies_via_ssh(cfg, cache_path)

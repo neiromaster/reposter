@@ -5,15 +5,17 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from src.reposter.config.settings import DownloaderConfig
+from src.reposter.config.settings import CookiesViaSshConfig, DownloaderConfig
 from src.reposter.exceptions import VKCookieError, VKSessionExpiredError
 from src.reposter.utils import browser as browser_module
 from src.reposter.utils import vk_cookies as vk_cookies_module
 from src.reposter.utils.browser import ResolvedFirefoxProfile
-from src.reposter.utils.ssh_cookies import CookieRow
+from src.reposter.utils.ssh_cookies import CookieFetchError, CookieRow
 from src.reposter.utils.vk_cookies import (
     LocalFirefoxCookies,
+    SshCookieSource,
     build_vk_cookie_header,
+    build_vk_cookie_source,
     is_vk_host,
 )
 
@@ -191,3 +193,94 @@ class TestLocalFirefoxCookies:
 
         assert db_path.read_bytes() == before
         assert not copy_dir.exists()
+
+
+def _ssh_cfg(enabled: bool = True) -> CookiesViaSshConfig:
+    return CookiesViaSshConfig(enabled=enabled, host="192.0.2.10", user="vasya", profile="default-release")
+
+
+class TestSshCookieSource:
+    @pytest.mark.asyncio
+    async def test_builds_header_from_ssh_rows(self):
+        rows = [
+            make_row(".vk.ru", "remixsid", "remix"),
+            make_row("example.com", "bar", "evil"),
+            make_row("vk.com", "foo", "bar"),
+        ]
+        source = SshCookieSource(_ssh_cfg(), wait_seconds=5)
+        with patch.object(vk_cookies_module, "fetch_cookie_rows_via_ssh", AsyncMock(return_value=rows)):
+            header = await source.get_cookie_header()
+        assert header == "remixsid=remix; foo=bar"
+
+    @pytest.mark.asyncio
+    async def test_empty_rows_raise_session_expired(self):
+        source = SshCookieSource(_ssh_cfg(), wait_seconds=5)
+        with (
+            patch.object(vk_cookies_module, "fetch_cookie_rows_via_ssh", AsyncMock(return_value=[])),
+            pytest.raises(VKSessionExpiredError),
+        ):
+            await source.get_cookie_header()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("retryable", [False, True])
+    async def test_cookie_fetch_error_maps_retryable(self, retryable: bool):
+        error = CookieFetchError("boom", retryable=retryable)
+        source = SshCookieSource(_ssh_cfg(), wait_seconds=5)
+        with (
+            patch.object(vk_cookies_module, "fetch_cookie_rows_via_ssh", AsyncMock(side_effect=error)),
+            pytest.raises(VKCookieError) as exc_info,
+        ):
+            await source.get_cookie_header()
+        assert exc_info.value.retryable is retryable
+
+    @pytest.mark.asyncio
+    async def test_refresh_opens_tab_and_sleeps(self):
+        cfg = _ssh_cfg()
+        source = SshCookieSource(cfg, wait_seconds=7)
+        with (
+            patch.object(vk_cookies_module, "open_vk_tab_via_ssh", AsyncMock()) as mock_open,
+            patch("src.reposter.utils.vk_cookies.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        ):
+            await source.refresh()
+        mock_open.assert_awaited_once_with(cfg)
+        mock_sleep.assert_awaited_once_with(7)
+
+    @pytest.mark.asyncio
+    async def test_refresh_failure_does_not_sleep(self):
+        source = SshCookieSource(_ssh_cfg(), wait_seconds=7)
+        with (
+            patch.object(
+                vk_cookies_module,
+                "open_vk_tab_via_ssh",
+                AsyncMock(side_effect=CookieFetchError("ssh down")),
+            ),
+            patch("src.reposter.utils.vk_cookies.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+            pytest.raises(VKCookieError) as exc_info,
+        ):
+            await source.refresh()
+        assert exc_info.value.retryable is True
+        mock_sleep.assert_not_awaited()
+
+
+class TestBuildVkCookieSource:
+    def test_ssh_wins_over_local(self, tmp_path: Path):
+        config = DownloaderConfig(
+            cookies_from_browser="firefox:profile",
+            cookies_via_ssh=_ssh_cfg(),
+            output_path=tmp_path / "out",
+        )
+        assert isinstance(build_vk_cookie_source(config), SshCookieSource)
+
+    def test_ssh_disabled_local_firefox(self, tmp_path: Path):
+        config = DownloaderConfig(cookies_from_browser="firefox:profile", output_path=tmp_path / "out")
+        assert isinstance(build_vk_cookie_source(config), LocalFirefoxCookies)
+
+    def test_chrome_rejected(self, tmp_path: Path):
+        config = DownloaderConfig(cookies_from_browser="chrome:Default", output_path=tmp_path / "out")
+        with pytest.raises(VKCookieError) as exc_info:
+            build_vk_cookie_source(config)
+        assert exc_info.value.retryable is False
+
+    def test_deprecated_browser_firefox_fallback(self, tmp_path: Path):
+        config = DownloaderConfig(browser="firefox", output_path=tmp_path / "out")
+        assert isinstance(build_vk_cookie_source(config), LocalFirefoxCookies)
