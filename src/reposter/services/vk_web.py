@@ -101,7 +101,7 @@ class VKWebClient:
             return self._token
         return await self._mint_locked()
 
-    async def _api_post_locked(self, method: str, params: Mapping[str, str] | None, token: str) -> Any:
+    async def _api_post_locked(self, method: str, params: Mapping[str, str] | None, token: str) -> tuple[str, Any]:
         form = dict(params or {})
         form["access_token"] = token
         headers = {
@@ -113,6 +113,8 @@ class VKWebClient:
         }
         url = f"{VK_API_BASE}/{method}?v={VK_API_VERSION}&client_id={VK_APP_ID}"
         resp = await self._post_locked(url, form=form, headers=headers)
+        if resp.status_code in (401, 403):
+            return "auth", None
         resp.raise_for_status()
         raw: Any = resp.json()
         envelope = cast(dict[str, Any], raw) if isinstance(raw, dict) else None
@@ -123,14 +125,39 @@ class VKWebClient:
             error = cast(dict[str, Any], error_raw)
             code = int(error.get("error_code", 0))
             message = str(error.get("error_msg", ""))
+            if code in AUTH_ERROR_CODES:
+                return "auth", None
             raise VKApiError(f"{method}: код {code}: {message}", code=code)
-        return envelope.get("response")
+        return "ok", envelope.get("response")
+
+    async def _ensure_token_with_refresh_locked(self, force: bool, refreshed: bool) -> tuple[str, bool]:
+        try:
+            return await self._ensure_token_locked(force=force), refreshed
+        except VKSessionExpiredError:
+            if refreshed:
+                raise
+            await self._source.refresh()
+            return await self._ensure_token_locked(force=True), True
 
     async def call(self, method: str, params: Mapping[str, str] | None = None) -> Any:
         """Calls a VK web API method and returns its ``response`` value."""
         async with self._lock:
-            token = await self._ensure_token_locked()
-            return await self._api_post_locked(method, params, token)
+            token, refreshed = await self._ensure_token_with_refresh_locked(False, False)
+            outcome, data = await self._api_post_locked(method, params, token)
+            if outcome == "auth":
+                self._token = None
+                token, refreshed = await self._ensure_token_with_refresh_locked(True, refreshed)
+                outcome, data = await self._api_post_locked(method, params, token)
+            if outcome == "auth" and not refreshed:
+                self._token = None
+                await self._source.refresh()
+                refreshed = True
+                token = await self._ensure_token_locked(force=True)
+                outcome, data = await self._api_post_locked(method, params, token)
+            if outcome == "auth":
+                self._token = None
+                raise VKSessionExpiredError(f"{method}: сессия VK истекла")
+            return data
 
     async def health_check(self) -> dict[str, Any]:
         """Checks that a VK web token can be obtained from the cookies."""
