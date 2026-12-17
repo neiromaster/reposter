@@ -41,14 +41,6 @@ class VKSessionExpiredError(Exception):
     pass
 
 
-class VKTokenistError(Exception):
-    """Custom exception for errors from the vk-tokenist service."""
-
-    def __init__(self, message: str, *, retryable: bool = True) -> None:
-        super().__init__(message)
-        self.retryable = retryable
-
-
 class BoostyPublicationError(Exception):
     """Custom exception for errors during Boosty post creation."""
 
