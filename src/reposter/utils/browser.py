@@ -164,6 +164,33 @@ def resolve_firefox_profile(value: str, ini_path: Path | None = None) -> Resolve
     return None
 
 
+def resolve_default_firefox_profile() -> ResolvedFirefoxProfile | None:
+    """Resolves the default Firefox profile from profiles.ini.
+
+    Prefers a profile marked ``Default=1``, then an ``Install*`` default path,
+    then the only profile when there is exactly one; multiple candidates
+    without a default are ambiguous and return None.
+    """
+    for ini in _firefox_profiles_ini_paths():
+        if not ini.is_file():
+            continue
+        try:
+            install_defaults, profiles = _read_profiles_ini(ini)
+        except configparser.Error:
+            continue
+        for name, path, marked_default in profiles:
+            if marked_default:
+                return ResolvedFirefoxProfile(path, name, True)
+        for default_path in install_defaults:
+            for name, path, _ in profiles:
+                if _same_path(default_path, path):
+                    return ResolvedFirefoxProfile(path, name, True)
+        if len(profiles) == 1:
+            name, path, _ = profiles[0]
+            return ResolvedFirefoxProfile(path, name, False)
+    return None
+
+
 def resolve_cookie_profile(spec: CookieSpec) -> tuple[str, str | None, str | None, str | None]:
     """Builds a cookiesfrombrowser tuple for yt-dlp from a CookieSpec.
 
