@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 from typing import cast
@@ -127,8 +128,9 @@ async def test_token_reminted_before_expiry(client: VKWebClient, time_control: S
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_empty_expires_defaults_to_hour(client: VKWebClient, time_control: SimpleNamespace):
-    mint_route = mock_mint(expires=0)
+@pytest.mark.parametrize("expires", [0, -5])
+async def test_nonpositive_expires_defaults_to_hour(client: VKWebClient, time_control: SimpleNamespace, expires: int):
+    mint_route = mock_mint(expires=expires)
     mock_api()
 
     await client.call("wall.get")
@@ -183,6 +185,76 @@ async def test_vk_error_raises_vk_api_error(client: VKWebClient):
 
 @pytest.mark.asyncio
 @respx.mock
+@pytest.mark.parametrize("error_code", ["abc", None])
+async def test_malformed_error_code_raises_vk_api_error(client: VKWebClient, error_code: object):
+    mock_mint()
+    respx.post(f"{VK_API_BASE}/wall.get").respond(json={"error": {"error_code": error_code, "error_msg": "weird"}})
+
+    with pytest.raises(VKApiError) as exc_info:
+        await client.call("wall.get")
+
+    assert exc_info.value.code is None
+    assert "wall.get" in str(exc_info.value)
+    assert "weird" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_captcha_error_code_14_is_vk_api_error(client: VKWebClient, source: FakeCookieSource):
+    mint_route = mock_mint()
+    api_route = respx.post(f"{VK_API_BASE}/wall.get").respond(
+        json={"error": {"error_code": 14, "error_msg": "Captcha needed"}}
+    )
+
+    with pytest.raises(VKApiError) as exc_info:
+        await client.call("wall.get")
+
+    assert exc_info.value.code == 14
+    assert "Captcha needed" in str(exc_info.value)
+    assert mint_route.call_count == 1
+    assert api_route.call_count == 1
+    assert source.refresh_calls == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_non_json_mint_response_raises_retryable_decoding_error(client: VKWebClient, source: FakeCookieSource):
+    respx.post(VK_LOGIN_URL).respond(200, text="<html>anti-ddos</html>")
+
+    with pytest.raises(httpx.DecodingError) as exc_info:
+        await client.call("wall.get")
+
+    assert "anti-ddos" not in str(exc_info.value)
+    assert source.refresh_calls == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_non_json_api_response_raises_retryable_decoding_error(client: VKWebClient, source: FakeCookieSource):
+    mock_mint()
+    respx.post(f"{VK_API_BASE}/wall.get").respond(200, text="<html>anti-ddos</html>")
+
+    with pytest.raises(httpx.DecodingError) as exc_info:
+        await client.call("wall.get")
+
+    assert "wall.get" in str(exc_info.value)
+    assert "anti-ddos" not in str(exc_info.value)
+    assert source.refresh_calls == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_mint_http_500_is_http_status_error(client: VKWebClient, source: FakeCookieSource):
+    respx.post(VK_LOGIN_URL).respond(500)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.call("wall.get")
+
+    assert source.refresh_calls == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_http_500_is_http_status_error(client: VKWebClient):
     mock_mint()
     respx.post(f"{VK_API_BASE}/wall.get").respond(status_code=500)
@@ -211,6 +283,37 @@ async def test_throttle_between_all_posts(client: VKWebClient, time_control: Sim
 
     assert len(time_control.sleeps) == 1
     assert time_control.sleeps[0] == pytest.approx(CALL_INTERVAL_SECONDS)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_throttle_between_api_calls(client: VKWebClient, time_control: SimpleNamespace):
+    mock_mint()
+    mock_api()
+
+    await client.call("wall.get")
+    await client.call("wall.get")
+
+    assert len(time_control.sleeps) == 2
+    assert all(sleep == pytest.approx(CALL_INTERVAL_SECONDS) for sleep in time_control.sleeps)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_concurrent_calls_serialize_and_mint_once(
+    client: VKWebClient, source: FakeCookieSource, time_control: SimpleNamespace
+):
+    mint_route = mock_mint()
+    api_route = mock_api()
+
+    results = await asyncio.gather(*(client.call("wall.get", {"n": str(i)}) for i in range(8)))
+
+    assert len(results) == 8
+    assert mint_route.call_count == 1
+    assert api_route.call_count == 8
+    assert source.cookies_reads == 1
+    assert len(time_control.sleeps) == 8
+    assert all(sleep == pytest.approx(CALL_INTERVAL_SECONDS) for sleep in time_control.sleeps)
 
 
 @pytest.mark.asyncio
