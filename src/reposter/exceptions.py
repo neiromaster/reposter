@@ -22,7 +22,9 @@ class TelegramManagerError(Exception):
 class VKApiError(Exception):
     """Custom exception for errors returned by the VK API."""
 
-    pass
+    def __init__(self, message: str, *, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class VKCookieError(Exception):
