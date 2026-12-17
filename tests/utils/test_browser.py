@@ -16,6 +16,7 @@ from src.reposter.utils.browser import (
     matches_firefox_profile_argv,
     parse_cookies_spec,
     resolve_cookie_profile,
+    resolve_default_firefox_profile,
     resolve_firefox_profile,
 )
 
@@ -381,3 +382,42 @@ class TestResolveCookieProfile:
             "basic",
             "shopping",
         )
+
+
+class TestResolveDefaultFirefoxProfile:
+    def test_marked_default_wins(self, profiles_ini: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(browser_module, "_firefox_profiles_ini_paths", lambda: (profiles_ini,))
+        resolved = resolve_default_firefox_profile()
+        assert resolved is not None
+        assert resolved.path == tmp_path / "Profiles" / "p3asfmiv.default"
+        assert resolved.is_default is True
+
+    def test_install_default_used_without_marked_default(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        ini = tmp_path / "profiles.ini"
+        ini.write_text(
+            "[Profile0]\nName=a\nIsRelative=1\nPath=Profiles/a\n"
+            "[Profile1]\nName=b\nIsRelative=1\nPath=Profiles/b\n"
+            "[InstallABC]\nDefault=Profiles/b\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(browser_module, "_firefox_profiles_ini_paths", lambda: (ini,))
+        resolved = resolve_default_firefox_profile()
+        assert resolved is not None
+        assert resolved.path == tmp_path / "Profiles" / "b"
+
+    def test_single_profile_fallback(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        ini = tmp_path / "profiles.ini"
+        ini.write_text("[Profile0]\nName=only\nIsRelative=1\nPath=Profiles/only\n", encoding="utf-8")
+        monkeypatch.setattr(browser_module, "_firefox_profiles_ini_paths", lambda: (ini,))
+        resolved = resolve_default_firefox_profile()
+        assert resolved is not None
+        assert resolved.name == "only"
+
+    def test_ambiguous_profiles_return_none(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        ini = tmp_path / "profiles.ini"
+        ini.write_text(
+            "[Profile0]\nName=a\nIsRelative=1\nPath=Profiles/a\n[Profile1]\nName=b\nIsRelative=1\nPath=Profiles/b\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(browser_module, "_firefox_profiles_ini_paths", lambda: (ini,))
+        assert resolve_default_firefox_profile() is None
