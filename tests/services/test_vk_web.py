@@ -300,6 +300,20 @@ async def test_throttle_between_api_calls(client: VKWebClient, time_control: Sim
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_api_calls_are_throttled_to_once_per_second(client: VKWebClient, time_control: SimpleNamespace):
+    mock_mint()
+    mock_api("wall.get")
+    mock_api("utils.resolveScreenName")
+
+    await client.call("wall.get")
+    await client.call("utils.resolveScreenName")
+
+    assert len(time_control.sleeps) == 2
+    assert all(sleep == pytest.approx(1.0) for sleep in time_control.sleeps)
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_concurrent_calls_serialize_and_mint_once(
     client: VKWebClient, source: FakeCookieSource, time_control: SimpleNamespace
 ):

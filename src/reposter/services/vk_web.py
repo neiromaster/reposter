@@ -17,7 +17,7 @@ VK_API_VERSION = "5.289"
 VK_LOGIN_URL = "https://login.vk.ru/?act=web_token"
 VK_API_BASE = "https://web.api.vk.ru/method"
 VK_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:141.0) Gecko/20100101 Firefox/141.0"
-CALL_INTERVAL_SECONDS = 0.35
+CALL_INTERVAL_SECONDS = 1.0
 TOKEN_REFRESH_AHEAD_SECONDS = 60.0
 AUTH_ERROR_CODES = frozenset({5, 1114, 1116, 1117})
 
