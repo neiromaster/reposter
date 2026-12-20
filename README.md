@@ -53,6 +53,8 @@ The main project configuration is located in the `config.yaml` file. Create this
 ```sh
 # Example .env
 # --- Core tokens and keys (can also be set via environment variables) ---
+VK_TOKENIST_KEY: api_key from %APPDATA%\vk-tokenist\config.json
+# VK_TOKENIST_URL: http://127.0.0.1:8765 (default)
 TELEGRAM_API_ID: Your Telegram API ID
 TELEGRAM_API_HASH: Your Telegram API Hash
 ```
@@ -158,18 +160,21 @@ To interact with the Telegram API on behalf of a user, you will need `api_id` an
 
 The first time the application runs with this data, it will ask for your phone number and confirmation code to create a session file (whose name is specified in `app.session_name`), which will be used for subsequent authorization.
 
-#### VK.ru (cookies)
+#### VK.ru (vk-tokenist)
 
-VK requires a logged-in Firefox profile (permanent user tokens are not supported). `reposter` takes the cookies from the same source configured for the downloader:
+VK no longer allows permanent user tokens. The VK ID access token is provided by the `vk-tokenist` service, which refreshes it on its own and serves the current token over HTTP.
 
-* `downloader.cookies_from_browser: firefox:<profile>` — a local Firefox profile; `firefox` without a profile uses the default profile; only Firefox is supported for VK;
-* `downloader.cookies_via_ssh` — when enabled, cookies are fetched from the remote Firefox over SSH and this source has priority over `cookies_from_browser`.
+1. **Set up vk-tokenist:**
+    * Follow the `vk-tokenist` README: configure the VK ID application, run `vk-tokenist login` once and start the service.
+    * Take `api_key` from its `config.json` (`%APPDATA%\vk-tokenist\config.json` on Windows).
 
-Log in to VK in that Firefox profile once. For every VK session `reposter` mints a short-lived web token from the cookies (`login.vk.ru/?act=web_token`) and calls VK methods through `web.api.vk.ru`. On an authorization error it retries once with a fresh token, and if the cookies are rejected it refreshes them (restarts the local Firefox or opens a VK tab in the remote Firefox over SSH) and retries once more. If VK still rejects the session after that, the call fails with `VKSessionExpiredError` and the binding is skipped without further retries; the next call (including the next binding) starts the recovery sequence again.
+2. **Configure reposter:**
+    * Set `VK_TOKENIST_KEY` to this `api_key` in `.env` or the environment.
+    * If the service listens on a non-default address (default `http://127.0.0.1:8765`), set `VK_TOKENIST_URL` as well.
 
-All requests to VK (`login.vk.ru` token mint and `web.api.vk.ru` methods) are sent at most once per second (`CALL_INTERVAL_SECONDS = 1.0` in `src/reposter/services/vk_web.py`). VK can still throttle requests with rate-limit errors (codes 6, 9 `Flood control`, 29). `reposter` retries both `utils.resolveScreenName` and `wall.get` with exponential backoff configured by `app.flood_control` (default: 30 s initial delay, doubled up to 300 s, 6 attempts total ≈ 12.5 min of waiting). If the flood-control retries are exhausted, the error is logged and the remaining bindings in the current cycle are skipped (the next cycle runs after `app.wait_time_seconds`). Between bindings `reposter` sleeps a random pause from `app.binding_pause` (default 5–15 s).
+`reposter` caches the access token until its `expires_at`, reloads it once and retries the VK call on VK authorization errors (code `5` or HTTP `401`), and uses the service's `/healthz` endpoint for its health check.
 
-In `bindings[].vk.domain`, a positive numeric ID refers to a group and is sent as `-N` (for example `12345` → `owner_id` `-12345`); a negative number is used as `owner_id` as-is (`-12345` → `-12345`). A name (an optional leading `@` is stripped) is resolved via `utils.resolveScreenName` to a group or user owner ID. The health check verifies that a web token can be minted from the configured cookies.
+Requests to the VK API are sent at most once per second (`CALL_INTERVAL_SECONDS = 1.0` in `src/reposter/managers/vk_manager.py`). VK can still throttle requests with rate-limit errors (codes 6, 9 `Flood control`, 29). `reposter` retries `wall.get` with exponential backoff configured by `app.flood_control` (default: 30 s initial delay, doubled up to 300 s, 6 attempts total ≈ 12.5 min of waiting). If the flood-control retries are exhausted, the error is logged and the remaining bindings in the current cycle are skipped (the next cycle runs after `app.wait_time_seconds`). Between bindings `reposter` sleeps a random pause from `app.binding_pause` (default 5–15 s).
 
 #### Boosty (Authentication)
 

@@ -20,9 +20,7 @@ from src.reposter.utils.ssh_cookies import (
     _run_command,
     _write_netscape_file,
     cookies_cache_path,
-    fetch_cookie_rows_via_ssh,
     fetch_cookies_via_ssh,
-    open_vk_tab_via_ssh,
     refresh_cookies_via_ssh,
 )
 
@@ -392,54 +390,3 @@ async def test_refresh_tab_failure_propagates(tmp_path: Path):
     with patch("src.reposter.utils.ssh_cookies._run_command", side_effect=fake), pytest.raises(CookieFetchError):
         await refresh_cookies_via_ssh(_ssh_cfg(), cache, wait_seconds=0)
     assert not cache.exists()
-
-
-@pytest.mark.asyncio
-async def test_fetch_cookie_rows_returns_rows_without_files(tmp_path: Path):
-    fake, _captured = _fake_run({"profiles.ini": INI_TEXT.encode(), "cookies.sqlite": _cookie_db_bytes(tmp_path)})
-    with patch("src.reposter.utils.ssh_cookies._run_command", side_effect=fake):
-        rows = await fetch_cookie_rows_via_ssh(_ssh_cfg())
-    assert [row.name for row in rows] == ["auth", "lid"]
-
-
-@pytest.mark.asyncio
-async def test_fetch_cookie_rows_empty_db_returns_empty(tmp_path: Path):
-    fake, _captured = _fake_run(
-        {"profiles.ini": INI_TEXT.encode(), "cookies.sqlite": _cookie_db_bytes(tmp_path, rows=[])}
-    )
-    with patch("src.reposter.utils.ssh_cookies._run_command", side_effect=fake):
-        rows = await fetch_cookie_rows_via_ssh(_ssh_cfg())
-    assert rows == []
-
-
-@pytest.mark.asyncio
-async def test_fetch_unknown_profile_error_is_not_retryable(tmp_path: Path):
-    ini = INI_TEXT.replace("default-release", "other-profile")
-    fake, _captured = _fake_run({"profiles.ini": ini.encode(), "cookies.sqlite": _cookie_db_bytes(tmp_path)})
-    with (
-        patch("src.reposter.utils.ssh_cookies._run_command", side_effect=fake),
-        pytest.raises(CookieFetchError) as exc_info,
-    ):
-        await fetch_cookie_rows_via_ssh(_ssh_cfg())
-    assert exc_info.value.retryable is False
-
-
-@pytest.mark.asyncio
-async def test_open_vk_tab_runs_ssh_command():
-    with patch("src.reposter.utils.ssh_cookies._run_command", new_callable=AsyncMock) as mock_run:
-        await open_vk_tab_via_ssh(_ssh_cfg())
-    args = mock_run.call_args.args[0]
-    assert args[0] == "ssh"
-    assert args[-1] == 'cmd /c start "" "firefox.exe" -headless -P "default-release" https://vk.com'
-
-
-@pytest.mark.asyncio
-async def test_refresh_waits_before_fetching(tmp_path: Path):
-    cache = tmp_path / "cookies.txt"
-    fake, _captured = _fake_run({"profiles.ini": INI_TEXT.encode(), "cookies.sqlite": _cookie_db_bytes(tmp_path)})
-    with (
-        patch("src.reposter.utils.ssh_cookies._run_command", side_effect=fake),
-        patch("src.reposter.utils.ssh_cookies.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
-    ):
-        await refresh_cookies_via_ssh(_ssh_cfg(), cache, wait_seconds=7)
-    mock_sleep.assert_awaited_once_with(7)

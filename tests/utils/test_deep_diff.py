@@ -133,11 +133,10 @@ class TestDeepDiff:
 
 class TestDeepDiffRedaction:
     def test_redacts_sensitive_key_on_change(self):
-        for key in ("access_token", "api_key"):
-            result = deep_diff({key: "old-secret"}, {key: "new-secret"})
-            assert result == [f"🔄 Изменено: {key} (значение скрыто)"]
-            assert "old-secret" not in " ".join(result)
-            assert "new-secret" not in " ".join(result)
+        result = deep_diff({"vk_tokenist_key": "old-secret"}, {"vk_tokenist_key": "new-secret"})
+        assert result == ["🔄 Изменено: vk_tokenist_key (значение скрыто)"]
+        assert "old-secret" not in " ".join(result)
+        assert "new-secret" not in " ".join(result)
 
     def test_redacts_sensitive_key_on_add(self):
         result = deep_diff({}, {"telegram_api_hash": "secret"})
